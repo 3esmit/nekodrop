@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified 2026-12-26 to list the experimental WCN7850 105B:E0FB board.
 namespace NekoDrop.Service;
 
 /// <summary>
@@ -331,6 +332,7 @@ public static class CardCatalog
     [
         @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B",
         @"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC",
+        @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B",
     ];
     /// <summary>The listed WCN7850 board ID <paramref name="instanceId"/> belongs to, or null.</summary>
     internal static string? Wcn7850VerifiedSubsysId(string instanceId) =>
@@ -929,6 +931,13 @@ public static class CardCatalog
               "manual wcn7850 board 80001EAC profile");
         Check(Wcn7850VerifiedSubsysId(qca1Eac + @"&REV_01\4&1") == qca1Eac, "80001EAC must keep its own binding ID");
         Check(MatchActive(@"PCI\VEN_17CB&DEV_1107&SUBSYS_80011EAC&REV_01\4&1") is null, "sibling board 80011EAC must not be taken");
+        const string qcaE0fb = @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B";
+        Check(qca is not null && MatchActive(qcaE0fb + @"&REV_01\4&1") == qca, "E0FB105B must use the on-demand WCN7850 profile");
+        Check(ManualProfile(qcaE0fb, "wcn7850") is { Chip: ChipKind.QcaWcn7850, RadioFamily: null },
+              "manual wcn7850 board E0FB105B profile");
+        Check(Wcn7850VerifiedSubsysId(qcaE0fb.ToLowerInvariant() + @"\4&1") == qcaE0fb, "E0FB105B must keep its own binding ID");
+        foreach (var other in new[] { @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FA105B", qcaE0fb + "0" })
+            Check(MatchActive(other) is null && ManualProfile(other, "wcn7850") is null, $"unlisted WCN7850 {other} must not be taken");
         Check(ManualProfile(@"PCI\VEN_17CB&DEV_1107", "wcn7850") is null,
               "manual wcn7850 rejects bare 17CB:1107 without verified subsystem");
         Check(ManualProfile(@"PCI\VEN_17CB&DEV_1107&SUBSYS_12341028", "wcn7850") is null,

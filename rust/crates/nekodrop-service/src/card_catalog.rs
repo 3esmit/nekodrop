@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified 2026-12-26 to list the experimental WCN7850 105B:E0FB board.
 //! Complete 40-profile PCIe/USB Wi-Fi hardware catalog matching `app/service/CardCatalog.cs`
 //! (v2.9.8), plus strict PnP hardware/instance ID parsing, subsystem classification,
 //! manual model overrides, vendor driver matching, and dynamic NPP-Radio v1 plugin profiles.
@@ -30,12 +31,14 @@ const AX201_SOF_HR_ID: &str = r"PCI\VEN_8086&DEV_7AF0&SUBSYS_00748086";
 const AX201_SOF_HR_7A70_ID: &str = r"PCI\VEN_8086&DEV_7A70&SUBSYS_00748086";
 const E440_GF_SUBSYS_ID: &str = r"PCI\VEN_8086&DEV_E440&SUBSYS_00948086";
 /// Qualcomm WCN7850 boards allowed for automatic takeover, each with an exact BDF
-/// in linux-firmware's board-2.bin: `105B:E0F7` (MSI MS-7E59 / NCM865) and
-/// `1EAC:8000` (ASUS TUF GAMING B650M-E, experimental). Other OEM boards stay on
+/// in linux-firmware's board-2.bin: `105B:E0F7` (MSI MS-7E59 / NCM865),
+/// `1EAC:8000` (ASUS TUF GAMING B650M-E, experimental) and
+/// `105B:E0FB` (experimental, hardware untested). Other OEM boards stay on
 /// qcwlan until they have an exact BDF and qcwlan restore results.
-pub const WCN7850_VERIFIED_SUBSYS_IDS: [&str; 2] = [
+pub const WCN7850_VERIFIED_SUBSYS_IDS: [&str; 3] = [
     r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B",
     r"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC",
+    r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B",
 ];
 /// 8086:A840 on these subsystems is an AX211 (GF radio), not a BE201 (Intel's netwtw6e.inf, #383).
 const AX211_BZ_SUBSYS_IDS: [&str; 4] = [
@@ -1862,6 +1865,34 @@ mod tests {
             r"PCI\VEN_17CB&DEV_1107&SUBSYS_8000105B&REV_01\4&1",
             r"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC0&REV_01\4&1",
             r"PCI\VEN_17CB&DEV_1103&SUBSYS_80001EAC&REV_01\4&1",
+        ] {
+            assert!(match_active(other).is_none(), "{other} must stay on its own driver");
+            assert!(manual_profile(other, "wcn7850").is_none(), "{other}");
+            assert!(wcn7850_verified_subsys_id(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn qca_wcn7850_e0fb105b_is_on_demand_only_and_requires_an_exact_board() {
+        let board = r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B";
+        for id in [
+            board,
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B&REV_01\4&1",
+            r"pci\ven_17cb&dev_1107&subsys_e0fb105b\4&1",
+        ] {
+            let p = match_active(id).unwrap_or_else(|| panic!("{id} must be active"));
+            assert_eq!(p.chip, ChipKind::QcaWcn7850);
+            assert_eq!(effective_mode(NetMode::Concurrent, &p.capabilities), NetMode::OnDemand);
+            assert_eq!(wcn7850_verified_subsys_id(id), Some(board));
+            assert!(manual_profile(id, "wcn7850").is_some(), "{id}");
+            assert!(keep_ble_beacon_during_transfer(&p, id), "{id}");
+        }
+        for other in [
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FA105B&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_105BE0FB",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105C",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B0",
+            r"PCI\VEN_17CB&DEV_1103&SUBSYS_E0FB105B",
         ] {
             assert!(match_active(other).is_none(), "{other} must stay on its own driver");
             assert!(manual_profile(other, "wcn7850").is_none(), "{other}");

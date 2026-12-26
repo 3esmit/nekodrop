@@ -2,7 +2,7 @@
 
 User-mode AWDL radio daemon (`nekodrop-radio-qca.exe`) for the Qualcomm WCN7850 / FastConnect 7800 Wi-Fi 7 PCIe adapter over `driver/regproxy` (`winawdl_regproxy.inf`), with zero kernel drivers and Secure Boot ON.
 
-## Verified Board & Exact BDF
+## Listed boards and exact BDF matching
 
 Automatic driver takeover is restricted to the OEM subsystems listed here:
 
@@ -11,13 +11,17 @@ Automatic driver takeover is restricted to the OEM subsystems listed here:
   ```text
   bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0f7,qmi-chip-id=2,qmi-board-id=255
   ```
-- **Experimental Hardware ID** (takeover enabled, no AirDrop or hand-back result yet): `PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC` (`REV_01`, ASUS TUF GAMING B650M-E), with its own exact entry:
+- **Experimental, offline checks only.** `PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B` (`REV_01`). On-demand takeover is enabled. Live AirDrop and Wi-Fi recovery are unverified.
+  ```text
+  bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0fb,qmi-chip-id=2,qmi-board-id=255
+  ```
+- **Experimental Hardware ID** ([tested on one PC](../docs/WCN7850.md)): `PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC` (`REV_01`, ASUS TUF GAMING B650M-E), with its own exact entry:
   ```text
   bus=pci,vendor=17cb,device=1107,subsystem-vendor=1eac,subsystem-device=8000,qmi-chip-id=2,qmi-board-id=255
   ```
 - **Firmware**: `ath12k/WCN7850/hw2.0/ncm865/{amss.bin,m3.bin}` and `ath12k/WCN7850/hw2.0/board-2.bin` (pinned in `scripts/fetch-deps.ps1`).
 
-Unverified `17CB:1107` OEM subsystems are **not** taken over automatically: `winawdl_regproxy.inf`, `qcaradio/radio.json`, `CardCatalog`, and `installer/install.ps1` keep the native `qcwlan` driver in place and report the unsupported board. `qca::select_bdf()` also refuses generic reference-board or `board_id=255` fallbacks.
+For unlisted `17CB:1107` OEM subsystems, `winawdl_regproxy.inf`, `qcaradio/radio.json`, `CardCatalog` and `installer/install.ps1` keep the native `qcwlan` driver in place and report the unsupported board. `qca::select_bdf()` also refuses generic reference-board or `board_id=255` fallbacks.
 
 ## End-to-End Device Instance Binding
 
