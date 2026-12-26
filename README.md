@@ -1,3 +1,5 @@
+> **[3esmit’s unofficial Windows fork](FORK.md)** includes the MT7925 discovery fix for Apple N1 devices and experimental on-demand AirDrop for Qualcomm FastConnect 7800 board `E0FB105B`. See [build and test results](FORK.md). The release links further down point to upstream builds.
+
 <p align="center">
   <img src="app/assets/nekodrop.png" width="128" alt="nekodrop">
 </p>

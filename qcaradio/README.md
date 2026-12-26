@@ -11,7 +11,7 @@ Automatic driver takeover is restricted to the OEM subsystems listed here:
   ```text
   bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0f7,qmi-chip-id=2,qmi-board-id=255
   ```
-- **Experimental, offline checks only.** `PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B` (`REV_01`). On-demand takeover is enabled. Live AirDrop and Wi-Fi recovery are unverified.
+- **Experimental, [hardware tested](../docs/WCN7850.md).** `PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B` (`REV_01`). On-demand startup on channel 149 and return to the Qualcomm driver on service stop passed. Phone transfers remain untested.
   ```text
   bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0fb,qmi-chip-id=2,qmi-board-id=255
   ```

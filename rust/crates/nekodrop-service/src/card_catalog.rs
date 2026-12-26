@@ -33,7 +33,7 @@ const E440_GF_SUBSYS_ID: &str = r"PCI\VEN_8086&DEV_E440&SUBSYS_00948086";
 /// Qualcomm WCN7850 boards allowed for automatic takeover, each with an exact BDF
 /// in linux-firmware's board-2.bin: `105B:E0F7` (MSI MS-7E59 / NCM865),
 /// `1EAC:8000` (ASUS TUF GAMING B650M-E, experimental) and
-/// `105B:E0FB` (experimental, hardware untested). Other OEM boards stay on
+/// `105B:E0FB` (experimental, startup and hand-back tested). Other OEM boards stay on
 /// qcwlan until they have an exact BDF and qcwlan restore results.
 pub const WCN7850_VERIFIED_SUBSYS_IDS: [&str; 3] = [
     r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B",

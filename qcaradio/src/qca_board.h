@@ -42,7 +42,7 @@ bool select_regdb(std::span<const uint8_t> board2, uint16_t subven, uint16_t sub
 /* WCN7850 boards allowed for automatic takeover. Each has an exact BDF entry in
  * linux-firmware ath12k/WCN7850/hw2.0/board-2.bin (qmi-chip-id=2,qmi-board-id=255):
  *   105B:E0F7  PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B (MSI MS-7E59 / NCM865)
- *   105B:E0FB  PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B (experimental, offline checks only)
+ *   105B:E0FB  PCI\VEN_17CB&DEV_1107&SUBSYS_E0FB105B (experimental, startup and hand-back tested)
  *   1EAC:8000  PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC (ASUS TUF GAMING B650M-E, experimental) */
 struct BoardId {
   uint16_t subven;
