@@ -9,7 +9,8 @@
 AppId={{6C1F2E7A-4B8E-4E57-9C61-5E2B1D0A9F31}
 AppName=nekodrop
 AppVersion={#AppVersion}
-AppPublisher=nekodrop project
+AppPublisher=3esmit (unofficial NekoDrop build)
+AppVerName=NekoDrop {#AppVersion} - 3esmit (MT7925 / WCN7850)
 DefaultDirName={autopf}\nekodrop
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -32,8 +33,9 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ptBR"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 Name: "zht"; MessagesFile: "ChineseTraditional.isl"
 Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
 Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
@@ -44,6 +46,13 @@ Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 
 [CustomMessages]
 Mcp=AI assistant (MCP)
+ptBR.Mcp=Assistente de IA (MCP)
+ptBR.Installing=Instalando o driver, o adaptador TAP, as regras do firewall e o serviço do NekoDrop. Isso leva cerca de um minuto.
+ptBR.Failed=Não foi possível instalar os componentes do NekoDrop.%n%n%1%n%nConsulte o registro em %2.
+ptBR.StartNow=Iniciar o NekoDrop
+ptBR.Desktop=Criar um atalho na área de trabalho
+ptBR.ClashEgress=Usar o Wi-Fi do NekoDrop nos clientes Clash (opcional para TUN)
+ptBR.ServiceDisabled=O NekoDrop foi atualizado. O AirDrop está pausado porque o serviço do Windows está desativado.%n%nPara usá-lo de novo, abra Serviços, defina o tipo de inicialização de nekodrop AirDrop como Automático e inicie o serviço.
 zh.Mcp=AI 助手 (MCP)
 zht.Mcp=AI 助手 (MCP)
 ServiceDisabled=nekodrop was updated. AirDrop is paused because its Windows service is disabled.%n%nTo use it again, set nekodrop AirDrop to Automatic and start it in Windows Services.
@@ -99,7 +108,7 @@ uk.ServiceDisabled=nekodrop оновлено. AirDrop призупинено, б
 
 [Tasks]
 #ifndef WpfRollback
-Name: "mcp"; Description: "{cm:Mcp}"
+Name: "mcp"; Description: "{cm:Mcp}"; Flags: unchecked
 #endif
 Name: "desktop"; Description: "{cm:Desktop}"
 
