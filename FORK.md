@@ -7,7 +7,7 @@ This unofficial Windows fork builds on [NekoDrop 3.7.1](https://github.com/zhezn
 | Hardware | Changes and evidence |
 | --- | --- |
 | MediaTek MT7925 | The MediaTek radio uses QoS frames for AWDL discovery and short replies. The original 3.5.1 build received a file from an iPhone 17 Pro. The port passed five offline radio tests on 3.7.1. |
-| Qualcomm FastConnect 7800, WCN7850 `17CB:1107`, subsystem `E0FB105B` | The driver INF, service, installer, radio and recovery tools recognize this exact board. The firmware must contain a matching board record. The [hardware test](docs/WCN7850.md) covered on-demand startup and driver hand-back. An iPhone transfer is still unverified. |
+| Qualcomm FastConnect 7800, WCN7850 `17CB:1107`, subsystem `E0FB105B` | The driver INF, service, installer, radio and recovery tools recognize this exact board. The firmware must contain a matching board record. The [hardware tests](docs/WCN7850.md) covered on-demand startup, two-way transfers with an MT7925 PC and an iPhone, and return to the Windows driver. One additional iPhone did not work. |
 
 The setup wizard identifies the fork, offers Brazilian Portuguese and leaves the MCP option unchecked. Its English fallback avoids selecting Chinese on systems without a matching translation. Upstream releases and updates can replace the modified binaries.
 
