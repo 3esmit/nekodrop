@@ -81,6 +81,8 @@ Parts: `card`, `plate` (selected navigation item), `button`, `input`, `popup`, `
 
 Stairs are drawn outside the control and take up `step × steps` more pixels, so they already form an outline. Cards are about 13 pixels apart and buttons about 8: keep outline plus shadow below that or neighbours will touch. A good start for cards is `step` 2, `steps` 1, `border` 2.
 
+The nekodrop wordmark in the title bar follows the weight of `shape.card` by itself: thin while border, stairs and hard shadow add up to 1 pixel or less, bold from 4 pixels on, and in proportion between. There is nothing to set.
+
 `fill` covers the control's own background, including its hover and selected colours. Use it on parts whose background never changes, such as `card` and `input`.
 
 ## Radar: `radar`

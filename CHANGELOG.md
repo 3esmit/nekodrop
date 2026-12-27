@@ -10,10 +10,12 @@
 
 ### 中文
 
+- **标题栏的 nekodrop 字标会跟着主题变粗细**：默认外观线条细，字标更细、更小、颜色更柔和；边框粗的主题（例如像素主题）保持原来的粗细，中间的主题自动过渡。
 - **雷达上的传输速度不再被裁掉一截**：英文等较长的语言里，设备下方放不下速度时只显示进度，例如「Sending 42%」；列表视图照常显示速度。
 
 ### English
 
+- **The nekodrop wordmark in the title bar follows the weight of the theme**: the default look has thin lines, so the word is thinner, smaller and softer there. Themes with thick borders, such as the pixel ones, keep the bold word, and the rest fall in between.
 - **The transfer speed on the radar is no longer cut off**: when there is no room for it under a device, only the progress is shown, such as "Sending 42%". The list view still shows the speed.
 
 ## v3.7.3 (Preview / 预览版)

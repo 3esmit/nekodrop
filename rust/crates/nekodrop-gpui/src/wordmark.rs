@@ -321,14 +321,36 @@ fn age(now: Instant, then: Instant) -> f32 {
 // theme's colours and stay sharp at every scale. No font is involved.
 const LEFT: f32 = 12.;
 const TOP: f32 = 34.;
-const STROKE: f32 = 24.;
 const WIDE: f32 = 861.;
 const TALL: f32 = 206.;
 const EYES: [f32; 2] = [368., 680.];
-/// Radius of an open eye, a little over the letters so that it looks as tall.
-const EYE: f32 = 54.;
-const RING: f32 = 10.;
 const LEVEL: f32 = 140.;
+
+/// The cut of the word: thin, small and a little grey among hairlines, bold
+/// among thick borders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cut {
+    stroke: f32,
+    /// Radius of an open eye, a little over the letters so that it looks as tall.
+    eye: f32,
+    ring: f32,
+    /// Width of the whole word in pixels.
+    width: f32,
+    /// How far the letters fade from the text colour to the secondary one.
+    fade: f32,
+}
+impl Cut {
+    fn new(weight: f32) -> Self {
+        let mix = |light: f32, bold: f32| light + (bold - light) * weight;
+        Self {
+            stroke: mix(17., 24.),
+            eye: mix(51., 54.),
+            ring: mix(8.5, 10.),
+            width: mix(84., 100.).round(),
+            fade: mix(0.5, 0.),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Pen {
@@ -362,6 +384,7 @@ const LETTERS: [&[Pen]; 10] = [
 struct Board {
     origin: Point<Pixels>,
     k: f32,
+    cut: Cut,
 }
 impl Board {
     fn at(self, x: f32, y: f32) -> Point<Pixels> {
@@ -382,10 +405,10 @@ impl Board {
         }
     }
     fn dot(self, win: &mut Window, x: f32, y: f32, c: Rgba) {
-        self.ellipse(win, x, y, STROKE / 2., STROKE / 2., c)
+        self.ellipse(win, x, y, self.cut.stroke / 2., self.cut.stroke / 2., c)
     }
     fn stroke(self, win: &mut Window, pens: &[Pen], c: Rgba) {
-        let mut path = PathBuilder::stroke(px(STROKE * self.k));
+        let mut path = PathBuilder::stroke(px(self.cut.stroke * self.k));
         let (mut first, mut last) = ((0., 0.), (0., 0.));
         for pen in pens {
             match *pen {
@@ -423,7 +446,7 @@ impl Board {
             let y = LEVEL - bow * 0.35;
             ((x - 43., y), (x, y + bow), (x + 43., y))
         };
-        let mut path = PathBuilder::stroke(px(STROKE * self.k));
+        let mut path = PathBuilder::stroke(px(self.cut.stroke * self.k));
         path.move_to(self.at(from.0, from.1));
         if squint > 0.02 {
             path.line_to(self.at(mid.0, mid.1));
@@ -431,7 +454,7 @@ impl Board {
             if let Ok(shape) = path.build() {
                 win.paint_path(shape, c)
             }
-            path = PathBuilder::stroke(px(STROKE * self.k));
+            path = PathBuilder::stroke(px(self.cut.stroke * self.k));
             path.move_to(self.at(mid.0, mid.1));
             path.line_to(self.at(to.0, to.1));
         } else {
@@ -447,15 +470,16 @@ impl Board {
     fn eye(self, win: &mut Window, i: usize, p: &Pose, ink: Rgba, iris: Rgba, pupil: Rgba) {
         // Below this the eye is a line, and the line bends.
         const LINE: f32 = 0.15;
+        let Cut { stroke, eye, ring, .. } = self.cut;
         let (x, open) = (EYES[i], p[i]);
         if open < LINE {
             let shut = 1. - open / LINE;
             return self.lid(win, x, 44. * shut * p[5], shut * p[6], i == 0, ink);
         }
-        let ry = STROKE / 2. + (EYE - STROKE / 2.) * ((open - LINE) / (1. - LINE)).min(1.);
-        let inner = ry - RING;
-        self.ellipse(win, x, LEVEL, EYE, ry, ink);
-        self.ellipse(win, x, LEVEL, EYE - RING, inner, iris);
+        let ry = stroke / 2. + (eye - stroke / 2.) * ((open - LINE) / (1. - LINE)).min(1.);
+        let inner = ry - ring;
+        self.ellipse(win, x, LEVEL, eye, ry, ink);
+        self.ellipse(win, x, LEVEL, eye - ring, inner, iris);
         // The pupil never leaves the iris, however far the eye looks.
         let tall = (35. - p[4].abs() * 0.6).min(inner - 5.);
         let dy = p[4].clamp(-(inner - tall).max(0.), (inner - tall).max(0.));
@@ -463,14 +487,17 @@ impl Board {
     }
 }
 
-/// The word itself, `width` pixels wide and centred on `y`.
-fn word(x: f32, y: f32, width: f32, pose: Pose, iris: u32, pupil: u32) -> Div {
+/// The word itself, centred on `y`.
+fn word(x: f32, y: f32, cut: Cut, pose: Pose, iris: u32, pupil: u32) -> Div {
+    let width = cut.width;
     let k = width / WIDE;
     let height = TALL * k;
-    let (ink, iris, pupil) = (rgb(INK), gpui::rgb(iris), gpui::rgb(pupil));
+    let (ink, iris, pupil) = (
+        gpui::rgb(skin::mix(skin::raw(INK), skin::raw(SUB), cut.fade)), gpui::rgb(iris), gpui::rgb(pupil),
+    );
     at(x, y - height / 2., width, height).child(
         canvas(|_, _, _| (), move |b, _, win, _| {
-            let board = Board { origin: b.origin, k };
+            let board = Board { origin: b.origin, k, cut };
             for pens in LETTERS {
                 board.stroke(win, pens, ink)
             }
@@ -482,7 +509,6 @@ fn word(x: f32, y: f32, width: f32, pose: Pose, iris: u32, pupil: u32) -> Div {
     )
 }
 
-pub const WIDTH: f32 = 100.;
 /// Left edge of the title button; the quick menu lines up with it.
 pub fn left() -> f32 {
     if skin::mac() { 98. } else { 42. }
@@ -492,7 +518,7 @@ pub fn left() -> f32 {
 /// where the bar can be dragged.
 static RIGHT: AtomicU32 = AtomicU32::new(0);
 pub fn right() -> f32 {
-    f32::from_bits(RIGHT.load(Relaxed)).max(left() + WIDTH)
+    f32::from_bits(RIGHT.load(Relaxed)).max(left() + Cut::new(0.).width)
 }
 
 impl Ui {
@@ -557,11 +583,12 @@ impl Ui {
         // A theme with its own brand picture keeps it, in front of the name.
         let art = parts::brand_art(17., 14., 22.);
         let start = if art.is_some() { 32. } else { 6. };
+        let cut = Cut::new(parts::weight());
         let text = words.map(|key| L::t(key)).unwrap_or_default();
         let text_w = if text.is_empty() { 0. } else {
             (pages::measure_text(cx, &text, 12., FontWeight::NORMAL) + 10.).clamp(24., 112.)
         };
-        let full = start + WIDTH + text_w + 20.;
+        let full = start + cut.width + text_w + 20.;
         let x = left();
         RIGHT.store((x + full).to_bits(), Relaxed);
         let entry = at(x, header_y + 6., full, 28.)
@@ -569,10 +596,10 @@ impl Ui {
             .when(opened, |d| d.bg(rgb(TINT)))
             .hover(|s| s.bg(rgb(TINT)))
             .children(art)
-            .child(word(start, 14., WIDTH, pose, iris, pupil))
+            .child(word(start, 14., cut, pose, iris, pupil))
             .when(text_w > 0., |d| {
                 let color = if calm == Mood::Trouble { RED } else { SUB };
-                d.child(txt(start + WIDTH + 8., 14., text_w - 6., text, 12., color))
+                d.child(txt(start + cut.width + 8., 14., text_w - 6., text, 12., color))
             })
             .child(icon(full - 10., 14., if opened { "\u{e70e}" } else { "\u{e70d}" }, 8., SUB));
         // The rest of the bar, up to the appearance button, moves the window.
