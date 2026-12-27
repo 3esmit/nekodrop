@@ -25,6 +25,7 @@ struct Sim {
     no_gateway: bool,
     restore_fail: bool,
     fail_proxy: bool,
+    stop_output: Option<Output>,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -299,6 +300,9 @@ impl HardwareBackend for MockHardwareBackend {
             m.ops.push("stop-awdl".into())
         } else if m.radio || m.awdl {
             m.ops.push("kill".into());
+            if let Some(output) = m.stop_output.take() {
+                m.lines.push(output);
+            }
             clean = !(m.radio && std::mem::take(&mut m.dirty));
             m.radio = false
         }
@@ -1408,6 +1412,76 @@ fn clean_handback_code10_restarts_device() {
         h.ordered(&["vendor", "restart"]);
         let restored = h.state().ops.iter().any(|o| o == "restore-wlan");
         assert_eq!(restored, works, "code10={code10}");
+    }
+}
+
+const SHUTDOWN_OFF_BUS: &str = "the card stopped answering on PCIe (every register reads 0xffffffff)";
+
+#[test]
+fn off_bus_reported_during_handback_never_binds_vendor() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus, "the final radio fault was lost");
+    assert_eq!(s.snapshot()["radio"], "error");
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy")), "unsafe hand-back: {:?}", m.ops);
+}
+
+#[test]
+fn off_bus_reported_during_restart_never_retakes_or_returns_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.ops.clear();
+    }
+    s.woke(t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus, "restart discarded the final radio fault");
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "radio" | "vendor" | "restart" | "proxy")), "unsafe restart: {:?}", m.ops);
+}
+
+#[test]
+fn stale_or_awdld_shutdown_output_does_not_mark_card_off_bus() {
+    for (stale, radio) in [(true, true), (false, false)] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        boot(&s, &h, t);
+        {
+            let mut m = h.state();
+            let generation = if stale { m.generation - 1 } else { m.generation };
+            m.stop_output = Some(Output { generation, radio, line: SHUTDOWN_OFF_BUS.into() });
+            m.ops.clear();
+        }
+        s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+        s.tick(t + sec(11));
+        s.tick(t + sec(12));
+        assert!(!s.lock().config.card_off_bus);
+        assert_eq!(s.snapshot()["radio"], "off");
+        assert!(h.state().ops.iter().any(|op| op == "vendor"));
     }
 }
 /// AX201 SoF/HR2: 7A70 starts at 80 MHz and persists 20 MHz only if 5 GHz TX

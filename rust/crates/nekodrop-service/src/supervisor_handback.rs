@@ -50,8 +50,9 @@ impl Supervisor {
     pub(super) fn hand_back(&self, epoch: u64, now: Instant) -> Result<()> {
         self.wait_restore();
         let wired = self.hw.wired();
-        let (card, traits, cfg, before, preferred, reconnect, claimed) = {
+        let (card, traits, cfg, before, preferred, reconnect, claimed, generation) = {
             let mut s = self.lock();
+            let generation = s.rt.generation;
             s.rt.generation += 1;
             s.rt.station = false;
             s.rt.retained = false;
@@ -78,9 +79,10 @@ impl Supervisor {
                 // With a cable in, only a Wi-Fi network Windows itself was on comes back.
                 !s.rt.user_off && !(wired && s.rt.windows_ssid.is_empty()),
                 s.rt.bind_attempted || s.rt.proxy_ready,
+                generation,
             )
         };
-        let stopped = self.hw.stop(traits, false);
+        let (stopped, off_bus) = self.stop_radio(traits, generation, epoch);
         let reset = {
             let mut s = self.lock();
             s.rt.unclean |= !stopped && traits.finish_scan_before_stop;
@@ -98,6 +100,9 @@ impl Supervisor {
                 }
                 Err(e) => self.log(&e),
             }
+        }
+        if off_bus {
+            return Err(OFF_BUS_DETAIL.into());
         }
         let selected_card = card.is_some();
         if let Some(c) = card.or_else(|| self.hw.find(None)) {
@@ -117,7 +122,7 @@ impl Supervisor {
             if ours && !c.profile.proxy_inf_name.is_empty() {
                 if cfg.card_off_bus {
                     if self.hw.still_off_bus(&c) {
-                        return Err("The Wi-Fi card stopped responding (it is off the PCIe bus). Shut the PC down, unplug its power for a minute, then start it again.".into());
+                        return Err(OFF_BUS_DETAIL.into());
                     }
                     let mut s = self.lock();
                     s.config.card_off_bus = false;

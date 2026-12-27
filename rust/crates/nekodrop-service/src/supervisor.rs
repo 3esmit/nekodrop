@@ -27,6 +27,8 @@ pub enum RadioState {
     Error,
 }
 
+const OFF_BUS_DETAIL: &str = "The Wi-Fi card stopped responding (it is off the PCIe bus). Shut the PC down, unplug its power for a minute, then start it again.";
+
 impl RadioState {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -787,6 +789,35 @@ impl Supervisor {
         drop(s);
         self.publish()
     }
+    // stop() drains child readers before returning. Inspect the departing generation's
+    // final output here, before tick discards it as stale or a vendor bind can run.
+    fn stop_radio(&self, traits: ChipTraits, generation: u64, epoch: u64) -> (bool, bool) {
+        let clean = self.hw.stop(traits, false);
+        let mut off_bus = false;
+        for output in self.hw.output() {
+            if output.generation != generation {
+                continue;
+            }
+            if output.radio {
+                off_bus |= parse_radio_line(&output.line).iter().any(|event| {
+                    matches!(event, RadioControlEvent::Fault { kind, .. } if kind == "off_bus")
+                });
+            }
+            self.log(&format!(
+                "{}: {}", if output.radio { "radio" } else { "awdld" }, output.line,
+            ));
+        }
+        if off_bus {
+            let mut s = self.lock();
+            if s.rt.epoch == epoch {
+                s.config.card_off_bus = true;
+                s.rt.hold = true;
+                self.save(&s);
+            }
+        }
+        (clean && !off_bus, off_bus)
+    }
+
     fn wait_restore(&self) {
         let task = self
             .reconnect
