@@ -32,6 +32,21 @@ impl Supervisor {
         Ok(())
     }
 
+    fn confirm_vendor_driver(&self, c: &CardInfo, epoch: u64, reset: bool) -> Result<()> {
+        if reset {
+            return self.check_unclean_restart(c, epoch);
+        }
+        if !self.hw.vendor_running(c) {
+            if !self.reset_card(c, true) {
+                return Err(self.handback_failure(
+                    c, epoch, "the Windows Wi-Fi driver failed to start".into(),
+                ));
+            }
+            self.log("the Windows driver started after a device restart");
+        }
+        Ok(())
+    }
+
     /// Restarts the device after an unclean radio stop or vendor Code 10; true when
     /// the Windows driver runs afterwards. `failed`: it did not start, so try a second time.
     fn reset_card(&self, c: &CardInfo, failed: bool) -> bool {
@@ -132,9 +147,7 @@ impl Supervisor {
                     }
                     return Ok(());
                 }
-                let vendor = current.as_ref().is_some_and(|o| {
-                    card::vendor_driver_started(Some(o), &c.instance_id, &cfg.vendor_inf)
-                });
+                let vendor = card::vendor_driver_bound(current.as_ref(), &c.instance_id, &cfg.vendor_inf);
                 if !vendor {
                     self.log("returning Wi-Fi card to Windows");
                     if let Err(e) = self.hw.bind_vendor(&c, &cfg.vendor_inf) {
@@ -156,20 +169,12 @@ impl Supervisor {
                             }
                             return Ok(());
                         }
-                    } else if reset {
-                        self.check_unclean_restart(&c, epoch)?;
-                    } else if !self.hw.vendor_running(&c) {
-                        // SetupAPI UpdateDriverForPlugAndPlayDevices can return success
-                        // while the vendor driver fails to start with Code 10 (#598).
-                        if !self.reset_card(&c, true) {
-                            return Err(self.handback_failure(
-                                &c, epoch, "the Windows Wi-Fi driver failed to start".into(),
-                            ));
-                        }
-                        self.log("the Windows driver started after a device restart");
+                    } else {
+                        self.confirm_vendor_driver(&c, epoch, reset)?;
                     }
-                } else if reset {
-                    self.check_unclean_restart(&c, epoch)?;
+                } else {
+                    // Code 10 does not mean the INF needs reinstalling. Recover its start.
+                    self.confirm_vendor_driver(&c, epoch, reset)?;
                 }
                 self.lock().rt.unclean = false;
             }

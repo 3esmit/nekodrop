@@ -25,6 +25,7 @@ struct Sim {
     no_gateway: bool,
     restore_fail: bool,
     fail_proxy: bool,
+    proxy_changes_owner_on_failure: bool,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -190,6 +191,7 @@ impl HardwareBackend for MockHardwareBackend {
         self.record("proxy");
         let mut m = self.state();
         if m.fail_proxy {
+            m.proxy |= m.proxy_changes_owner_on_failure;
             return Err("proxy failed".into());
         }
         m.proxy = true;
@@ -1409,6 +1411,50 @@ fn clean_handback_code10_restarts_device() {
         let restored = h.state().ops.iter().any(|o| o == "restore-wlan");
         assert_eq!(restored, works, "code10={code10}");
     }
+}
+
+/// A failed takeover may leave the original INF attached; reinstalling it adds another PnP start.
+#[test]
+fn failed_proxy_takeover_does_not_reinstall_an_already_bound_vendor_driver() {
+    for code10 in [1, 3] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        {
+            let mut m = h.state();
+            m.fail_proxy = true;
+            m.code10 = code10;
+        }
+        s.boot();
+        s.tick(t);
+        s.tick(t + sec(1));
+        let m = h.state();
+        assert!(!m.ops.iter().any(|op| op == "vendor"), "unnecessary vendor reinstall: {:?}", m.ops);
+        assert_eq!(m.ops.iter().filter(|op| *op == "restart").count(), code10.min(2) as usize);
+        assert_eq!(s.lock().rt.vendor_returned, code10 <= 2);
+    }
+}
+
+/// SetupAPI can switch the INF even when the new driver fails to start; restore that case.
+#[test]
+fn failed_proxy_takeover_that_changed_owner_still_restores_vendor() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    {
+        let mut m = h.state();
+        m.fail_proxy = true;
+        m.proxy_changes_owner_on_failure = true;
+        m.code10 = 1;
+    }
+    s.boot();
+    s.tick(t);
+    s.tick(t + sec(1));
+    h.ordered(&["proxy", "vendor", "restart", "restore-wlan"]);
+    assert!(s.lock().rt.vendor_returned);
+    assert!(!h.state().proxy);
 }
 /// AX201 SoF/HR2: 7A70 starts at 80 MHz and persists 20 MHz only if 5 GHz TX
 /// actually stalls (#478), while 7AF0 still starts at 20 MHz and explicit false stays 80 MHz.
