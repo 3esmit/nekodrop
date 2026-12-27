@@ -428,7 +428,10 @@ void WifiBeacon::parse(const uint8_t *f, size_t len) {
     const uint8_t *v = f + i + 2;
     i += 2 + n; // A malformed payload invalidates only this IE.
     if (id == 1 || id == 50) _ap_rates.insert(_ap_rates.end(), v, v + n);
-    else if (id == 5 && n >= 2) _dtim = v[1] ? v[1] : 1;
+    else if (id == 5 && n >= 2) {
+      _dtim_count = v[0];
+      _dtim = v[1] ? v[1] : 1;
+    }
     else if (id == 48 && n >= 18) {
       /* RSN (9.4.2.25): version, group cipher, pairwise ciphers, AKMs,
        * capabilities, PMKIDs, group management cipher. The group cipher
@@ -735,6 +738,7 @@ void WifiStation::handle_mgmt(const RxFrame &in) {
   const uint8_t sub = f.data[0] & 0xf0;
   if (sub == 0x80 || sub == 0x50) { /* beacon, probe response */
     learn_beacon(f.data, f.len);
+    _beacon_tsf = in.tsf;
     return;
   }
   if (std::memcmp(f.data + 4, _addr.data(), 6) != 0) return;
@@ -816,6 +820,8 @@ void WifiStation::handle_mgmt(const RxFrame &in) {
     p.ap_vht_mcs = _ap_vht_mcs;
     p.he = false;
     p.ap_he = _ap_he;
+    p.beacon_tsf = _beacon_tsf;
+    p.dtim_count = _dtim_count;
     if (_he_asked) {
       /* HE only if the response carries HE Capabilities and Operation too;
        * its values win over the beacon's. */
@@ -994,6 +1000,13 @@ void WifiStation::handle_data(const RxFrame &f) {
   _rx.last_rate = f.rate_n_flags;
   _rx.last_rate_width = static_cast<uint8_t>((f.rate_n_flags >> 11) & 0x7);
   _rx.last_rate_mcs = static_cast<uint8_t>(f.rate_n_flags & 0x0f);
+  if (!group) {
+    _rx.last_unicast_rate = f.rate_n_flags;
+    _rx.last_dbm = f.dbm;
+    if (f.rate_n_flags & (1u << 26)) _rx.uni_vht++;
+    else if (f.rate_n_flags & (1u << 8)) _rx.uni_ht++;
+    else _rx.uni_legacy++;
+  }
   const uint8_t *da = f.data + 4, *sa = f.data + 16;
   if (std::memcmp(sa, _addr.data(), 6) == 0) return; /* our own broadcast, echoed */
   const uint8_t *body = f.data + h;
@@ -1086,10 +1099,55 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
   }
   if (!plain() && !encrypted) return;
   if (_state != State::Running) return;
+  if (_rx_log < 48) {
+    _rx_log++;
+    int proto = -1, sp = -1, dp = -1;
+    if (ethertype == 0x0800 && len >= 20 && (body[0] >> 4) == 4) {
+      proto = body[9];
+      const size_t ihl = static_cast<size_t>(body[0] & 0x0f) * 4;
+      if ((proto == 6 || proto == 17) && ihl + 4 <= len) {
+        sp = be16(body + ihl);
+        dp = be16(body + ihl + 2);
+      }
+    }
+    char lb[224];
+    std::snprintf(lb, sizeof(lb),
+                  "station: rx eth=0x%04x len=%zu da=%02x:%02x:%02x:%02x:%02x:%02x sa=%02x:%02x:%02x:%02x:%02x:%02x proto=%d %d->%d",
+                  ethertype, len, da[0], da[1], da[2], da[3], da[4], da[5], sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                  proto, sp, dp);
+    _log(lb);
+    if (proto == 17 && sp == 67 && dp == 68) {
+      const size_t ihl = static_cast<size_t>(body[0] & 0x0f) * 4;
+      const size_t bo = ihl + 8;
+      auto hexs = [](const uint8_t *p, size_t n, char *out) {
+        static const char d[] = "0123456789abcdef";
+        for (size_t i = 0; i < n; i++) { out[i * 2] = d[p[i] >> 4]; out[i * 2 + 1] = d[p[i] & 15]; }
+        out[n * 2] = 0;
+      };
+      char h1[80], h2[80], h3[80];
+      hexs(body, 24, h1);
+      hexs(body + bo + 236, 16, h2);
+      hexs(body + bo + 268, 16, h3);
+      char hb[320];
+      const unsigned f10 = be16(body + 6);
+      std::snprintf(hb, sizeof(hb), "station: dhcp raw ip[0..24]=%s flags=0x%04x bootp236=%s opt=%s", h1, f10, h2, h3);
+      _log(hb);
+    }
+  }
   const bool rx_dhcp = ethertype == 0x0800 && sta_mac_nat::payload_is_dhcp(body, len, false);
   if (rx_dhcp) {
-    if (const uint8_t msg = sta_mac_nat::dhcp_message_type(body, len, false))
+    if (const uint8_t msg = sta_mac_nat::dhcp_message_type(body, len, false)) {
       _dhcp_bcast.on_rx(msg);
+      if (_dhcp_rx_log < 16) {
+        _dhcp_rx_log++;
+        const char *nm = msg == 2 ? "OFFER" : msg == 5 ? "ACK" : msg == 6 ? "NAK" : msg == 3 ? "REQUEST"
+                          : msg == 1 ? "DISCOVER" : msg == 7 ? "RELEASE" : msg == 8 ? "INFORM" : "?";
+        char b[160];
+        std::snprintf(b, sizeof(b), "station: DHCP from AP: type %u (%s), %zu bytes, %s", msg, nm, len,
+                      (da[0] & 1) ? "broadcast" : "unicast");
+        _log(b);
+      }
+    }
   }
   const uint8_t *tap_da = da;
   std::vector<uint8_t> translated;
@@ -1110,8 +1168,13 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
     _rx_packets++;
     _rx_bytes += 14 + len;
     if (!(da[0] & 1)) _rx_unicast_bytes += 14 + len;
-  } else if (_rx.tap_failed++ < 5) {
-    _log("station: writing to the TAP adapter failed");
+  } else {
+    if (_rx.tap_failed++ < 5) {
+      _log("station: writing to the TAP adapter failed (error " +
+           std::to_string(_tap.last_error()) + ")");
+    }
+    /* A failed write usually means the TAP media state dropped and Windows
+     * unbound the adapter's IP; tick() re-asserts it so DHCP runs again. */
   }
 }
 
@@ -1343,6 +1406,13 @@ void WifiStation::on_ethernet(const uint8_t *frame, size_t len) {
     force_dhcp_bcast = _dhcp_bcast.on_tx(msg, ciaddr_zero, latched_now);
     if (latched_now)
       _log("station: no unicast DHCP reply; retrying with DHCP broadcast flag");
+    if (_dhcp_tx_log < 16) {
+      _dhcp_tx_log++;
+      char b[160];
+      std::snprintf(b, sizeof(b), "station: DHCP to AP: type %u, ciaddr_zero=%d, force_bcast=%d, latched=%d, %zu bytes",
+                    msg, ciaddr_zero ? 1 : 0, force_dhcp_bcast ? 1 : 0, latched_now ? 1 : 0, payload_len);
+      _log(b);
+    }
   }
   const bool need_nat = _mac_nat && (ethertype == 0x0806 || tx_dhcp ||
                                      (ethertype == 0x86dd && payload_len >= 48 && payload[6] == 58));
@@ -1631,19 +1701,45 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
     }
     std::vector<uint8_t> m4 = make_reply(key_version() | kKeyPairwise | kKeyMic | kKeySecure, {});
     add_mic(m4);
-    /* During a rekey message 4 goes out under the key in use. */
-    const bool protect = _keys_installed;
-    remember(m4, protect);
-    if (!send_eapol(m4, protect)) {
-      /* Not even queued (round 2 #6): no keys yet; the AP repeats 3/4. */
-      _m4_unsent = true;
-      _log("station: message 4/4 could not be queued; waiting for 3/4 again");
+    if (_rekey) {
+      /* During a rekey message 4 goes out under the key in use; the new
+       * key goes in once message 4 has left. */
+      remember(m4, true);
+      if (!send_eapol(m4, true)) {
+        _m4_unsent = true;
+        _log("station: message 4/4 could not be queued; waiting for 3/4 again");
+        return;
+      }
+      _install_at = _now + 20000;
+      _log("station: 4-way handshake 3/4 received, 4/4 sent (rekey)");
       return;
     }
-    /* Keys go in once message 4 has left: installing first would make the
-     * firmware encrypt it. */
-    _install_at = _now + 20000;
-    _log("station: 4-way handshake 3/4 received, 4/4 sent");
+    /* First handshake: the keys go into the firmware BEFORE message 4
+     * leaves, as mac80211 does set_key before msg4 and as the 9560 STA
+     * probe did (probe-coexw0-20261227-094121.log: ADD_STA_KEY pairwise +
+     * group, then M4, and the first DHCP OFFER arrived 140 ms later).
+     * With the keys installed after 4/4 the AP already sends protected
+     * frames while the firmware has no key, and everything it sends in
+     * that window (the DHCP OFFER included) is lost. Message 4 itself is
+     * sent in the clear (send_eapol(..., false)): the AP does not protect
+     * it either. */
+    if (!_dev.sta_set_key(false, 0, _ptk + 32)) return fail("could not install the pairwise key");
+    _ptk_installed = true;
+    if (_gtk_len && !install_gtk()) return fail("could not install the group key");
+    if (!install_igtk()) return fail("could not install the integrity group key");
+    _keys_installed = true;
+    remember(m4, false);
+    if (!send_eapol(m4, false)) {
+      /* Not even queued: the AP repeats 3/4 and the repeat is answered
+       * from _last_reply. The keys are already in. */
+      _log("station: message 4/4 could not be queued; waiting for 3/4 again");
+    } else {
+      _log("station: 4-way handshake 3/4 received, keys installed, 4/4 sent");
+    }
+    _state = State::Running;
+    _state_since = _now;
+    _tap.set_connected(true);
+    _log("station: connected to \"" + _cfg.ssid + "\" (" + akm_name() + ")");
   } else if (!(info & kKeyPairwise) && (info & kKeyAck) && (info & kKeyMic)) {
     /* Group key handshake (rekey). */
     /* During a pairwise rekey the AP's group message waits: it repeats it
@@ -1676,6 +1772,25 @@ void WifiStation::tick(uint64_t now_us) {
   /* First tick after start() before _now was populated: anchor _state_since so
    * Listening genuinely waits for a beacon instead of timing out immediately. */
   if (_state != State::Idle && _state_since == 0) _state_since = now_us;
+  /* TAP media watchdog: if writing to the TAP adapter starts failing (the
+   * media state was dropped and Windows took the IP off the adapter),
+   * re-assert "connected" so Windows runs DHCP again and the internet path
+   * recovers by itself. At most once per 5 s, and only while failures are
+   * still occurring. */
+  if (_state == State::Running && now_us >= _tap_reassert_at) {
+    const uint64_t wfail = _tap.write_stats().failed;
+    if (_rx.tap_failed > _tap_reassert_failed || wfail > _tap_reassert_wfail) {
+      _tap_reassert_failed = _rx.tap_failed;
+      _tap_reassert_wfail = wfail;
+      _tap_reassert_at = now_us + 5000000;
+      if (_tap.set_connected(true)) {
+        _log("station: TAP write failing - re-asserted the TAP media state");
+      } else {
+        _log("station: re-asserting the TAP media state failed (error " +
+             std::to_string(_tap.last_ctl_error()) + ")");
+      }
+    }
+  }
   if (_yield && !_yield_paused && _yield_at && now_us >= _yield_at) {
     _yield_at = 0;
     if (_state == State::Running && _dev.sta_pause(true)) {
