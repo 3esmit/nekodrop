@@ -480,24 +480,9 @@ fn protocol_network(protocol: &str, candidates: &[LanCandidate], xiaomi_interfac
     if protocol == "huaweishare" {
         return huawei_network(candidates);
     }
-    let pinned = xiaomi_interface.trim();
-    if matches!(protocol, "xiaomi" | "xiaomi-lyra")
-        && (pinned.is_empty() || pinned.eq_ignore_ascii_case("@wifi"))
-    {
-        if let Some(wifi) = crate::networking::select_wifi_candidate(candidates) {
-            return (wifi.addr.to_string(), wifi.prefix_len());
-        }
-        if !pinned.is_empty() {
-            return Network::default();
-        }
-    }
-    if matches!(protocol, "xiaomi" | "xiaomi-lyra") && !pinned.is_empty() {
-        // Resolve the current IP and prefix every time; DHCP changes must not
-        // change the selected interface or silently fall back to another LAN.
-        return crate::networking::rank_lan_candidates(candidates)
-            .into_iter()
-            .find(|c| c.interface_name.eq_ignore_ascii_case(pinned))
-            .map(|c| (c.addr.to_string(), c.prefix_len()))
+    if matches!(protocol, "xiaomi" | "xiaomi-lyra") {
+        return crate::networking::select_xiaomi_network(candidates, xiaomi_interface)
+            .map(|(ip, prefix)| (ip.to_string(), prefix))
             .unwrap_or_default();
     }
     crate::networking::select_lan_address_with_prefix(candidates, None)
