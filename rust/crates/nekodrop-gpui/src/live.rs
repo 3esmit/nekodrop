@@ -1654,6 +1654,10 @@ async fn run(
                         tr.air_stopped();
                         dirty = true;
                     }
+                    "protocol.stopped" if v["protocol"] == "xiaomi-lyra" => {
+                        tr.clear_worker("xiaomi-lyra");
+                        dirty = true;
+                    }
                     "protocol.stopped" if v["protocol"] == "mtav1" => {
                         tr.clear_mtav1_holds();
                         dirty = true;
