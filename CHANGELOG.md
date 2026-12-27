@@ -6,6 +6,16 @@
 
 ---
 
+## Unreleased
+
+### 中文
+
+- **雷达上的传输速度不再被裁掉一截**：英文等较长的语言里，设备下方放不下速度时只显示进度，例如「Sending 42%」；列表视图照常显示速度。
+
+### English
+
+- **The transfer speed on the radar is no longer cut off**: when there is no room for it under a device, only the progress is shown, such as "Sending 42%". The list view still shows the speed.
+
 ## v3.7.3 (Preview / 预览版)
 
 ### 中文

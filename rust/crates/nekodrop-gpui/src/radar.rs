@@ -126,7 +126,32 @@ pub(super) fn radar_status(p:&serde_json::Value,width:f32,cx:&App)->String{
         return compact_routes(nearby::field(p,"onlineCount"),routes,|text|
             pages::measure_text(cx,text,11.5,FontWeight::NORMAL)+9.<=width);
     }
-    nearby::peer_status(p).into_owned()
+    whole_parts(&nearby::peer_status(p),|text|
+        pages::measure_text(cx,text,11.5,FontWeight::NORMAL)+4.<=width).to_owned()
+}
+// Leave out the last parts of a status rather than cut one in half: without
+// room for the speed, "Sending 42% · 48.5 MB/s" becomes "Sending 42%".
+fn whole_parts(status:&str,fits:impl Fn(&str)->bool)->&str{
+    let mut kept=status;
+    while let Some((rest,last))=kept.rsplit_once(" · ") {
+        // A speed gets the room of its longest form, or it would come and go
+        // each time it passes 10 or 100.
+        let speed=last.strip_suffix("B/s").and_then(|v|v.split_once(' '));
+        if speed.map_or_else(||fits(kept),|(_,unit)|fits(&format!("{rest} · 888.8 {unit}B/s"))) {break}
+        kept=rest;
+    }
+    kept
+}
+
+#[::core::prelude::v1::test]
+fn a_status_drops_whole_parts_and_the_speed_does_not_flicker(){
+    let at=|room:usize,s:&'static str|whole_parts(s,|t|t.chars().count()<=room);
+    assert_eq!(at(24,"Sending 42% · 48.5 MB/s"),"Sending 42% · 48.5 MB/s");
+    for speed in ["Sending 42% · 9.9 MB/s","Sending 42% · 48.5 MB/s","Sending 42% · 120.3 MB/s"] {
+        assert_eq!(at(23,speed),"Sending 42%");
+    }
+    assert_eq!(at(5,"Sending 42%"),"Sending 42%");
+    assert_eq!(at(10,"AirDrop · LocalSend · Quick Share"),"AirDrop");
 }
 
 #[::core::prelude::v1::test]
