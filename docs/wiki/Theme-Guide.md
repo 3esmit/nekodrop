@@ -84,7 +84,7 @@
 | `radarBackground` | 雷达卡片的背景 |
 | `hub.idle` / `empty` / `transferring` / `done` | 雷达中心：平时、没有设备、传输中、完成。没写的状态用 `idle` |
 | `avatarFrame` | 套在设备圆外面的框，中间留透明。画布是 62 像素见方，设备圆占中间 50 像素，画成 31×31 正好放大两倍 |
-| `brandMark` | 程序标志 |
+| `brandMark` | 程序标志；换成图片时，主窗口把它放在字标前面 |
 | `devices.desktop` / `laptop` / `tablet` / `phone` | 设备图标 |
 
 一张图可以写成文件名 `"assets/bg.png"`、`images` 里的名字、`data:image/png;base64,…`，或者直接画。需要更多控制时写成对象：`{ "src": "assets/bg.png", "fit": "cover", "opacity": 0.3 }`。

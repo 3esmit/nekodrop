@@ -524,7 +524,6 @@ impl Ui {
         self.nav.change = (old.is_some() && to.is_some())
             .then(|| (Instant::now(), if to > old { 1. } else { -1. }));
         self.quick_popup = None;
-        self.recv_popup = None;
         self.plugin_peer = None;
         self.thumb_drag = None;
         w.blur();
@@ -586,7 +585,7 @@ impl Ui {
         };
         // Keep hover feedback inside this title bar. No deferred tooltip
         // entity can outlive the palette or panel it was hovering over.
-        let room = right - 32. - if skin::mac() { 320. } else { 268. };
+        let room = right - 32. - if skin::mac() { 336. } else { 280. };
         let mode = L::t(key);
         let control = at(right - 32., header_y + 5., 32., 30.)
             .group("appearance")
@@ -601,7 +600,6 @@ impl Ui {
         root.child(
             press(control, 94030, cx, move |s, _, cx| {
                 s.quick_popup = None;
-                s.recv_popup = None;
                 s.plugin_peer = None;
                 s.state.color_mode = next.into();
                 skin::activate(&s.state);
@@ -642,7 +640,6 @@ impl Ui {
             s.nav.hidden = !s.nav.hidden;
             s.nav.hot = None;
             s.quick_popup = None;
-            s.recv_popup = None;
             placement::set_hidden(s.demo, s.nav.hidden);
             if !skin::layout().rail.is_horizontal() {
                 s.nav.resize(w, s.nav.tab.is_some(), s.demo, s.still, cx);

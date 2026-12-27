@@ -2,7 +2,12 @@
   <img src="../../app/assets/nekodrop.png" width="128" alt="nekodrop">
 </p>
 
-<h1 align="center">nekodrop</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../app/assets/wordmark-dark.svg">
+    <img src="../../app/assets/wordmark.svg" width="320" alt="nekodrop">
+  </picture>
+</h1>
 
 <p align="center"><a href="../wiki/MCP-en.md">MCP · v3.4.1 Preview</a></p>
 
