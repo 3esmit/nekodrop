@@ -13,12 +13,14 @@
 - **标题栏新字标**：左上角的图标和文字换成会动的 nekodrop 字标，两个 o 是一双猫眼，颜色跟随主题。眼睛会反映当前状态：准备中一睁一闭，就绪时双眼睁开，收发文件、成功、失败、待命、暂停和出错也各有表情。系统关闭动画时保持静止。
 - **两个菜单合成一个**：点字标打开，谁可以发给我、自动接收、跨生态中继、联网方式和关联设备都在里面；窗口较矮时可以滚动。
 - **就绪状态更准确**：AirDrop 还在启动时不再提前显示「已就绪」；网卡不支持 AirDrop 时，等其他互传协议真正可用后才算就绪。
+- **RTL8851BU 升为黄金级**（#798，感谢 @WYCJames000）：v3.7.2 上三次空闲归还都自动连回 Wi-Fi（16～22 秒），双向 1 GB AirDrop 实测通过。原本没连 Wi-Fi 时不会自动重连，这是设计如此。详见 [RTL8851BU.md](docs/RTL8851BU.md)。
 
 ### English
 
 - **New wordmark in the title bar**: the icon and the plain name are now one animated nekodrop wordmark. Its two o's are cat eyes in the colour of your theme, and they show the current state: opening in turns while starting, both open when ready, with their own looks for sending, receiving, success, failure, standby, paused and errors. They stay still when animations are off in Windows.
 - **One menu instead of two**: click the wordmark for who can send to you, auto-accept, the relay, the networking mode and linked devices. It scrolls in a short window.
 - **A more accurate ready state**: nekodrop no longer says it is ready while AirDrop is still starting. On a card without AirDrop it is ready once another sharing protocol is really available.
+- **RTL8851BU is now rated Gold** (#798, thanks @WYCJames000): on v3.7.2 all three idle hand-backs rejoined Wi-Fi in 16 to 22 seconds, and 1 GB AirDrop transfers passed in both directions. If the PC was not on Wi-Fi before, it does not rejoin, by design. See [RTL8851BU.md](docs/RTL8851BU.md).
 
 ## v3.7.2 (Preview / 预览版)
 
