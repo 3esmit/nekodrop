@@ -6,6 +6,11 @@
 
 ---
 
+## Unreleased
+
+- **RTL8851BU 升为黄金级**：v3.7.2 正式版上 3/3 次空闲归还自动连回 Wi-Fi（16.2–22.2s），未连 Wi‑Fi 时不自动重连为设计；双向 1 GB AirDrop 实测通过。补充了 12-27 的参数调优结果：当前可测范围已无优化空间；旧记的「WLAN 查询约 5 分钟」来自测试在 handback 窗口内调 netsh（service 约 2s 完成，测试已修），不影响正常使用。详见 [RTL8851BU.md](docs/RTL8851BU.md)。
+- **RTL8851BU is now rated Gold**: on the v3.7.2 release, 3/3 idle hand-backs rejoined Wi‑Fi (16.2–22.2s); not auto-rejoining when Windows was not on Wi‑Fi is by design; two-way 1 GB AirDrop verified. The 12-27 tuning notes: no further gain in the measurable host parameter space. The old “~5 min WLAN query” wait was a test netsh query during hand-back (the service finished in ~2s; the probe is fixed) and does not affect normal use. See [RTL8851BU.md](docs/RTL8851BU.md).
+
 ## v3.7.2 (Preview / 预览版)
 
 ### 中文
