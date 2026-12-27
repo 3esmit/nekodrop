@@ -324,7 +324,8 @@ impl SupervisorInner {
             self.stop();
             return;
         }
-        if self.effective_pin() == 0 {
+        let on_wifi_channel = self.traits().station_on_awdl_channel && self.rt.station;
+        if self.effective_pin() == 0 && !on_wifi_channel {
             let passive = self.traits().passive_channel_fallback
                 && self.rt.passive.is_some_and(|t| age(now, t) >= seconds(30))
                 && self.channel > 14

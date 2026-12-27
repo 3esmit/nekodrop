@@ -194,6 +194,18 @@ impl Supervisor {
             } else {
                 None
             };
+            if let Some(n) = n.as_ref().filter(|n| {
+                s.traits().station_on_awdl_channel && !matches!(n.channel, 6 | 44 | 149)
+            }) {
+                // Not remembered as unsupported: the router may change channel.
+                s.note(format!(
+                    "Wi-Fi: the access point is on channel {}, which this card cannot share with AirDrop; AirDrop runs on demand",
+                    n.channel
+                ));
+                s.concurrent_fallback = "channel".into();
+                s.stop();
+                return Ok(());
+            }
             s.ssid = n.as_ref().map(|n| n.ssid.clone()).unwrap_or_default();
             (n, s.launch_config(), s.rt.generation)
         };
@@ -247,7 +259,12 @@ impl Supervisor {
 
         let ch = radio_backends::chip_channel_for(
             c.profile.chip,
-            if cfg.pin_channel != 0 {
+            if let Some(n) = net
+                .as_ref()
+                .filter(|_| chip_traits(c.profile.chip).station_on_awdl_channel && sta.is_some())
+            {
+                n.channel
+            } else if cfg.pin_channel != 0 {
                 cfg.pin_channel
             } else {
                 requested

@@ -404,27 +404,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* Concurrent Wi-Fi without a service that knows how to pass --sta-config yet:
-   * when the launcher gives no station config, look for a drop-in file so the
-   * stock On-Demand launch ("<ch> --width <w> --country CC") still joins Wi-Fi
-   * beside the AWDL listener. NEKODROP_IWM_STA_CONF overrides the path. */
-  if (sta_config_path.empty()) {
-    const char *env_conf = std::getenv("NEKODROP_IWM_STA_CONF");
-    if (env_conf && *env_conf && GetFileAttributesA(env_conf) != INVALID_FILE_ATTRIBUTES) {
-      sta_config_path = env_conf;
-      log_line(std::string("station: using drop-in config ") + sta_config_path);
-    } else {
-      for (const char *cand : {"C:\\ProgramData\\nekodrop\\iwm-sta.conf",
-                               "C:\\ProgramData\\nekodrop\\run\\sta.conf"}) {
-        if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
-          sta_config_path = cand;
-          log_line(std::string("station: using drop-in config ") + sta_config_path);
-          break;
-        }
-      }
-    }
-  }
-
   SetConsoleCtrlHandler(ctrl_handler, TRUE);
   const bool hires = (timeBeginPeriod(1) == TIMERR_NOERROR);
 
@@ -1349,7 +1328,7 @@ int main(int argc, char **argv) {
                       static_cast<unsigned long long>(xs.uni_ht),
                       static_cast<unsigned long long>(xs.uni_vht));
       }
-      {
+      if (sta) {
         uint64_t rn = 0, rus = 0, wn = 0, wus = 0;
         dev.io_stats(rn, rus, wn, wus);
         static uint64_t last_rn = 0, last_rus = 0, last_wn = 0, last_wus = 0;
@@ -1388,7 +1367,8 @@ int main(int argc, char **argv) {
                " awdl=" + std::to_string(rx_awdl) + " fwd=" + std::to_string(rx_fwd) +
                " tx=" + std::to_string(tx_sent) + " ack=" + std::to_string(dev.tx_acked_count()) +
                " fail=" + std::to_string(dev.tx_failed_count()) + rbuf + stbuf);
-      log_line("sagg: sub=" + std::to_string(dev.sta_agg_submitted()) +
+      if (sta)
+        log_line("sagg: sub=" + std::to_string(dev.sta_agg_submitted()) +
                " txresp=" + std::to_string(dev.sta_agg_txresp()) +
                " ba=" + std::to_string(dev.sta_agg_notifs()) +
                " txed=" + std::to_string(dev.sta_agg_txed()) +

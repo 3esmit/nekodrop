@@ -143,6 +143,8 @@ public:
   void sta_join_update(const StaParams &p);
   bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]);
   bool sta_set_mfp(bool on) { (void)on; return true; }
+  /* sec_ctl is chosen per frame, so message 4 still leaves in the clear. */
+  bool sta_keys_before_m4() const { return true; }
   bool sta_set_igtk(unsigned, const uint8_t[16], uint64_t) { return false; }
   bool sta_rate_control() { return false; }
   bool sta_tlc() const { return false; }

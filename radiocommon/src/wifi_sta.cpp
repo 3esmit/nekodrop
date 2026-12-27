@@ -1101,43 +1101,6 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
   }
   if (!plain() && !encrypted) return;
   if (_state != State::Running) return;
-  if (_rx_log < 48) {
-    _rx_log++;
-    int proto = -1, sp = -1, dp = -1;
-    if (ethertype == 0x0800 && len >= 20 && (body[0] >> 4) == 4) {
-      proto = body[9];
-      const size_t ihl = static_cast<size_t>(body[0] & 0x0f) * 4;
-      if ((proto == 6 || proto == 17) && ihl + 4 <= len) {
-        sp = be16(body + ihl);
-        dp = be16(body + ihl + 2);
-      }
-    }
-    char lb[224];
-    std::snprintf(lb, sizeof(lb),
-                  "station: rx eth=0x%04x len=%zu da=%02x:%02x:%02x:%02x:%02x:%02x sa=%02x:%02x:%02x:%02x:%02x:%02x proto=%d %d->%d",
-                  ethertype, len, da[0], da[1], da[2], da[3], da[4], da[5], sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
-                  proto, sp, dp);
-    _log(lb);
-    if (proto == 17 && sp == 67 && dp == 68) {
-      const size_t ihl = static_cast<size_t>(body[0] & 0x0f) * 4;
-      const size_t bo = ihl + 8;
-      auto hexs = [](const uint8_t *p, size_t n, char *out) {
-        static const char d[] = "0123456789abcdef";
-        for (size_t i = 0; i < n; i++) { out[i * 2] = d[p[i] >> 4]; out[i * 2 + 1] = d[p[i] & 15]; }
-        out[n * 2] = 0;
-      };
-      char h1[80] = "<short>", h2[80] = "<short>", h3[80] = "<short>";
-      if (len >= 24) hexs(body, 24, h1);
-      if (len >= bo + 284) {
-        hexs(body + bo + 236, 16, h2);
-        hexs(body + bo + 268, 16, h3);
-      }
-      char hb[320];
-      const unsigned f10 = len >= 8 ? be16(body + 6) : 0;
-      std::snprintf(hb, sizeof(hb), "station: dhcp raw ip[0..24]=%s flags=0x%04x bootp236=%s opt=%s", h1, f10, h2, h3);
-      _log(hb);
-    }
-  }
   const bool rx_dhcp = ethertype == 0x0800 && sta_mac_nat::payload_is_dhcp(body, len, false);
   if (rx_dhcp) {
     if (const uint8_t msg = sta_mac_nat::dhcp_message_type(body, len, false)) {
@@ -1705,28 +1668,26 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
     }
     std::vector<uint8_t> m4 = make_reply(key_version() | kKeyPairwise | kKeyMic | kKeySecure, {});
     add_mic(m4);
-    if (_rekey) {
-      /* During a rekey message 4 goes out under the key in use; the new
-       * key goes in once message 4 has left. */
-      remember(m4, true);
-      if (!send_eapol(m4, true)) {
+    if (_rekey || !_dev.sta_keys_before_m4()) {
+      /* During a rekey message 4 goes out under the key in use. */
+      const bool protect = _keys_installed;
+      remember(m4, protect);
+      if (!send_eapol(m4, protect)) {
+        /* Not even queued (round 2 #6): no keys yet; the AP repeats 3/4. */
         _m4_unsent = true;
         _log("station: message 4/4 could not be queued; waiting for 3/4 again");
         return;
       }
+      /* Keys go in once message 4 has left: installing first would make the
+       * firmware encrypt it. */
       _install_at = _now + 20000;
-      _log("station: 4-way handshake 3/4 received, 4/4 sent (rekey)");
+      _log("station: 4-way handshake 3/4 received, 4/4 sent");
       return;
     }
-    /* First handshake: the keys go into the firmware BEFORE message 4
-     * leaves, as mac80211 does set_key before msg4 and as the 9560 STA
-     * probe did (probe-coexw0-20261227-094121.log: ADD_STA_KEY pairwise +
-     * group, then M4, and the first DHCP OFFER arrived 140 ms later).
-     * With the keys installed after 4/4 the AP already sends protected
-     * frames while the firmware has no key, and everything it sends in
-     * that window (the DHCP OFFER included) is lost. Message 4 itself is
-     * sent in the clear (send_eapol(..., false)): the AP does not protect
-     * it either. */
+    /* First handshake on a radio that picks the cipher per frame (iwm): the
+     * keys go in before message 4 leaves, as mac80211 does. Installed after
+     * it, everything the AP sends in between (the DHCP OFFER included) is
+     * lost for want of a key. Message 4 itself still goes out in the clear. */
     if (!_dev.sta_set_key(false, 0, _ptk + 32)) return fail("could not install the pairwise key");
     _ptk_installed = true;
     if (_gtk_len && !install_gtk()) return fail("could not install the group key");

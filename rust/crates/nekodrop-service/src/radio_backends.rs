@@ -196,6 +196,9 @@ pub struct ChipTraits {
     /// probes. RTL8851BU is on-demand-only, and its radio daemon keeps the
     /// previously advertised MAC until explicitly restarted.
     pub disable_awdl_black_hole_rotation: bool,
+    /// The radio sits on one channel, so Wi-Fi beside AirDrop only works while the
+    /// access point is on an AirDrop channel, and that channel is the one to start on.
+    pub station_on_awdl_channel: bool,
 }
 
 impl Default for ChipTraits {
@@ -213,6 +216,7 @@ impl Default for ChipTraits {
             single_stream: false,
             no_rx_ldpc: false,
             disable_awdl_black_hole_rotation: false,
+            station_on_awdl_channel: false,
         }
     }
 }
@@ -306,6 +310,7 @@ pub fn chip_traits(chip: ChipKind) -> ChipTraits {
         },
         ChipKind::Iwm => ChipTraits {
             stop: RadioStop::QuitCheckExit,
+            station_on_awdl_channel: true,
             ..Default::default()
         },
         ChipKind::Rtl8852 | ChipKind::Rtl8852Usb => ChipTraits {
@@ -841,6 +846,7 @@ mod tests {
                 ChipKind::Iwm,
                 ChipTraits {
                     stop: RadioStop::QuitCheckExit,
+                    station_on_awdl_channel: true,
                     ..Default::default()
                 },
             ),

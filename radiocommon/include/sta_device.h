@@ -31,6 +31,9 @@ public:
   virtual void sta_join_update(const StaParams &p) = 0;
   virtual bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]) = 0;
   virtual bool sta_set_mfp(bool on) = 0;
+  /* The first 4-way handshake may install the keys before message 4 leaves:
+   * only for a radio that still sends that frame in the clear when asked. */
+  virtual bool sta_keys_before_m4() const { return false; }
   virtual bool sta_set_igtk(unsigned key_id, const uint8_t key[16], uint64_t rsc) = 0;
   /* Firmware rate control for the AP; afterwards sta_tlc() is true and
    * frames sent with TxRate::Auto use it. */
@@ -90,6 +93,7 @@ public:
     return _dev.sta_set_key(group, key_index, key);
   }
   bool sta_set_mfp(bool on) override { return _dev.sta_set_mfp(on); }
+  bool sta_keys_before_m4() const override { return keys_before_m4_impl(_dev, 0); }
   bool sta_set_igtk(unsigned key_id, const uint8_t key[16], uint64_t rsc) override {
     return _dev.sta_set_igtk(key_id, key, rsc);
   }
@@ -127,6 +131,10 @@ public:
   bool sta_pause(bool pause) override { return _dev.sta_pause(pause); }
 
 private:
+  template <class D>
+  static auto keys_before_m4_impl(const D &d, int) -> decltype(d.sta_keys_before_m4()) { return d.sta_keys_before_m4(); }
+  template <class D>
+  static bool keys_before_m4_impl(const D &, long) { return false; }
   template <class D>
   static auto fw_ba_impl(const D &d, int) -> decltype(d.sta_fw_ba()) { return d.sta_fw_ba(); }
   template <class D>
