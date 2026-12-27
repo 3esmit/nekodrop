@@ -809,11 +809,12 @@ impl Supervisor {
         }
         if off_bus {
             let mut s = self.lock();
+            // The hardware fault survives cancellation; only this operation's hold is scoped.
+            s.config.card_off_bus = true;
             if s.rt.epoch == epoch {
-                s.config.card_off_bus = true;
                 s.rt.hold = true;
-                self.save(&s);
             }
+            self.save(&s);
         }
         (clean && !off_bus, off_bus)
     }

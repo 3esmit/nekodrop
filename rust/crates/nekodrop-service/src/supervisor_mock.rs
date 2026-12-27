@@ -26,6 +26,8 @@ struct Sim {
     restore_fail: bool,
     fail_proxy: bool,
     stop_output: Option<Output>,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
+    saved_off_bus: bool,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -99,8 +101,9 @@ impl HardwareBackend for MockHardwareBackend {
         self.record("load");
         KnownNetworks::memory()
     }
-    fn persist(&self, _: &ServiceConfig) {
-        self.record("save")
+    fn persist(&self, cfg: &ServiceConfig) {
+        self.record("save");
+        self.state().saved_off_bus = cfg.card_off_bus;
     }
     fn find(&self, _: Option<&str>) -> Option<CardInfo> {
         self.record("find");
@@ -294,6 +297,10 @@ impl HardwareBackend for MockHardwareBackend {
         Ok(())
     }
     fn stop(&self, _: ChipTraits, only: bool) -> bool {
+        let on_stop = self.state().on_stop.take();
+        if let Some(on_stop) = on_stop {
+            on_stop();
+        }
         let mut m = self.state();
         let mut clean = true;
         if only {
@@ -1483,6 +1490,31 @@ fn stale_or_awdld_shutdown_output_does_not_mark_card_off_bus() {
         assert_eq!(s.snapshot()["radio"], "off");
         assert!(h.state().ops.iter().any(|op| op == "vendor"));
     }
+}
+
+#[test]
+fn off_bus_shutdown_fault_survives_a_superseding_request() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.on_stop = Some(Box::new(move || { inner.lock().unwrap().rt.epoch += 1; }));
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.lock().config.card_off_bus, "a superseded request lost the hardware fault");
+    assert!(h.state().saved_off_bus, "the fault was not persisted");
+    let epoch = s.lock().rt.epoch;
+    assert!(s.hand_back(epoch, t + sec(12)).is_err());
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
 }
 /// AX201 SoF/HR2: 7A70 starts at 80 MHz and persists 20 MHz only if 5 GHz TX
 /// actually stalls (#478), while 7AF0 still starts at 20 MHz and explicit false stays 80 MHz.
