@@ -14,6 +14,7 @@
 #include "iwmreg.h"
 #include "proxy.h"
 #include "rx_reorder.h"
+#include "sta_device.h"
 
 struct IwmRxFrame {
   const uint8_t *data = nullptr;
@@ -22,6 +23,7 @@ struct IwmRxFrame {
   int8_t rssi_dbm = -100;
   uint32_t rate_n_flags = 0;
   uint64_t tsf = 0;
+  uint16_t status = 0; /* IWM_RX_MPDU_RES_STATUS_* */
 };
 
 struct IwmAggStats {
@@ -61,6 +63,9 @@ public:
 
   /* Stage 4: configure monitor/listener on given channel (e.g. 44/149) and width (20/40/80 MHz). */
   bool start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t mac[6]);
+  /* EXPERIMENT: STA-first bring-up (no listener). Sets PHY channel for the STA MAC,
+   * mirroring PoC sta_start order (PHY MODIFY -> MAC ADD -> BINDING -> queues -> ADD_STA). */
+  bool prepare_sta_first(uint8_t channel, unsigned width_mhz);
   bool set_channel(uint8_t channel, unsigned width_mhz);
   bool set_mac_address(const uint8_t mac[6]);
   bool set_country(const std::string &alpha2);
@@ -123,6 +128,48 @@ public:
   const std::array<uint8_t, 6> &hw_mac() const { return _hw_mac; }
   uint32_t hw_rev() const { return _hw_rev; }
   uint32_t hw_rf_id() const { return _hw_rf_id; }
+
+  /* ---- Wi-Fi station backend (StaDevice contract, see sta_device.h) ---- */
+  bool sta_join(const StaParams &p);
+  bool sta_associated(uint16_t aid, uint8_t dtim_period);
+  void sta_join_update(const StaParams &p);
+  bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]);
+  bool sta_set_mfp(bool on) { (void)on; return true; }
+  bool sta_set_igtk(unsigned, const uint8_t[16], uint64_t) { return false; }
+  bool sta_rate_control() { return false; }
+  bool sta_tlc() const { return false; }
+  bool sta_he_capable() const { return false; }
+  void note_sta_rx_decrypted() { _sta_rx_decrypted++; }
+  void note_sta_rx_dec_error() { _sta_rx_dec_errors++; }
+  int sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt);
+  bool sta_tx_has_room() const;
+  bool sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window);
+  bool sta_remove_rx_ba(unsigned tid);
+  bool sta_tx_agg_capable() const { return false; }
+  bool sta_fw_ba() const { return false; }
+  bool sta_tx_agg_setup() { return false; }
+  bool sta_tx_agg_enable(bool) { return false; }
+  bool sta_tx_agg_flush() { return false; }
+  bool sta_tx_agg_ready() const { return false; }
+  uint16_t sta_tx_agg_seq() const { return 0; }
+  unsigned sta_tx_agg_queued() const { return 0; }
+  unsigned sta_tx_agg_cap() const { return 0; }
+  int sta_transmit_agg(const uint8_t *, size_t, bool, bool = true) { return -1; }
+  void sta_kick_tx_agg() {}
+  bool sta_pause(bool) { return false; }
+  void sta_leave();
+  void sta_service();
+  bool sta_leave_pending() const { return _sta_leave_pending; }
+  const StaParams &sta_params() const { return _sta_params; }
+  bool sta_active() const { return _sta_active; }
+  bool sta_associated_now() const { return _sta_assoc; }
+  uint64_t sta_tx_acked() const { return _sta_tx_acked; }
+  uint64_t sta_tx_failed() const { return _sta_tx_failed; }
+  uint64_t sta_tx_submitted() const { return _sta_tx_submitted; }
+  uint64_t sta_rx_decrypted() const { return _sta_rx_decrypted; }
+  uint64_t sta_rx_dec_errors() const { return _sta_rx_dec_errors; }
+  uint64_t sta_key_errors() const { return _sta_key_errors; }
+  uint16_t sta_last_tx_status() const { return _sta_last_tx_status; }
 
 private:
   struct TxRing {
@@ -229,6 +276,21 @@ private:
   bool send_time_quota();
   bool disable_beacon_filter();
 
+  /* Wi-Fi station helpers (BSS_STA on MAC 1/0 sharing PHY 0 with the listener) */
+  bool send_mac_ctxt_sta(uint32_t action, const StaParams &p, bool associated, uint16_t aid, uint16_t bi,
+                         uint8_t dtim_period);
+  bool send_binding_shared(bool with_sta);
+  bool add_sta_self(const StaParams &p, bool associated);
+  bool send_sta_protect_session();
+  bool sta_unprotect_session();
+  bool send_sta_lq();
+  bool sta_install_key(bool group, unsigned key_index, const uint8_t key[16]);
+  bool sta_do_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window);
+  bool sta_do_remove_rx_ba(unsigned tid);
+  uint32_t sta_tx_rate(const TxRate &rate) const;
+  bool sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, uint8_t ac);
+  void sta_teardown(bool full);
+
   /* Peer RX & TX Block Ack helpers (stations 3..8, bound to listener MAC 0) */
   static constexpr unsigned kPeerSlots = 6;
   static constexpr uint8_t peer_sta_id(unsigned slot) { return static_cast<uint8_t>(3u + slot); }
@@ -270,6 +332,7 @@ private:
   TxRing _auxq;
   TxRing _monq;
   TxRing _aggq;
+  std::array<TxRing, IWM_AC_NUM> _sta_q{};
 
   DmaBuf _kw_dma;
   DmaBuf _sched_dma;
@@ -377,6 +440,7 @@ private:
   RxReorder _reorder;
   const RxFn *_active_rx_cb = nullptr;
   bool _mac_added = false;
+  bool _sta_first_mode = false;
   bool _promisc = true;
   bool _ba_station = false;
   uint8_t _ba_tids = 0;
@@ -388,4 +452,32 @@ private:
   uint16_t _agg_seq = 0;
   uint32_t _ba_epoch = 0;
   IwmAggStats _agg_stats{};
+
+  /* Wi-Fi station state */
+  StaParams _sta_params{};
+  bool _sta_active = false;
+  bool _sta_assoc = false;
+  bool _sta_mac_added = false;
+  bool _sta_binding_added = false;
+  bool _sta_leave_pending = false;
+  struct PendingStaBa { bool add = false; unsigned tid = 0; uint16_t ssn = 0, window = 0; };
+  std::deque<PendingStaBa> _sta_ba_pending;
+  bool _sta_time_event_active = false;
+  uint32_t _sta_time_event_uid = 0;
+  uint8_t _sta_ba_tids = 0;
+  uint8_t _sta_baid[8]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  uint8_t _sta_ptk[16]{};
+  uint8_t _sta_gtk[16]{};
+  uint8_t _sta_gtk_idx = 1;
+  bool _sta_ptk_valid = false;
+  bool _sta_gtk_valid = false;
+  uint64_t _sta_ptk_pn = 0;
+  uint64_t _sta_gtk_pn = 0;
+  uint64_t _sta_tx_submitted = 0;
+  uint64_t _sta_tx_acked = 0;
+  uint64_t _sta_tx_failed = 0;
+  uint64_t _sta_rx_decrypted = 0;
+  uint64_t _sta_rx_dec_errors = 0;
+  uint64_t _sta_key_errors = 0;
+  uint16_t _sta_last_tx_status = 0;
 };
