@@ -1,22 +1,88 @@
 # Changelog / 更新日志
 
 > Release channels / 发布通道：
-> - **Stable（稳定版 / Latest）**：长期保留、经过稳定基线锁定的版本。当前稳定版为 **`v3.6.5`**（首个稳定基线为 `v0.1.22`）。
+> - **Stable（稳定版 / Latest）**：长期保留、经过稳定基线锁定的版本。当前稳定版为 **`v3.7.4`**（首个稳定基线为 `v0.1.22`）。
 > - **Preview（预览版 / Pre-release）**：持续迭代的预览版（客户端默认也会收到；取消勾选「包括预览版」就只收稳定版）；GitHub Releases 保留最新 5 个非稳定版（预览版、测试版），稳定版从 v2.8.0 起保留（已撤回的版本除外），历史 Git Tag 全部保留。
 
 ---
 
-## Unreleased
+## v3.7.4 (Stable / 稳定版)
 
 ### 中文
 
-- **标题栏的 nekodrop 字标会跟着主题变粗细**：默认外观线条细，字标更细、更小、颜色更柔和；边框粗的主题（例如像素主题）保持原来的粗细，中间的主题自动过渡。
-- **雷达上的传输速度不再被裁掉一截**：英文等较长的语言里，设备下方放不下速度时只显示进度，例如「Sending 42%」；列表视图照常显示速度。
+**从 v3.6.5 升级**：包含 v3.6.6 到 v3.7.3 各预览版和本版的更新。
+
+#### 本版新增
+
+- **字标跟着主题变粗细**：默认外观线条细，标题栏的字标更细、更小、颜色更柔和；边框粗的主题（例如像素主题）用粗字标，中间的主题自动过渡。
+- **雷达上的传输速度不再被裁掉一截**：设备下方放不下时只显示进度，列表视图照常显示速度。
+- **归还网卡更稳妥**（#804、#806，感谢 @YoungSx）：原厂驱动已经装好、只是没启动成功时，直接重启设备，不再重复安装驱动。MT7921 / MT7922 在关闭时才报告「掉线」的，也会记下来并停止接管，提示断电后再开机，网卡恢复后自动继续。
+
+#### 界面与主题
+
+- 左上角的图标和文字换成会动的 nekodrop 字标，两个 o 是一双猫眼，会反映准备、就绪、收发、成功、失败和暂停。点一下打开菜单，原来的两个菜单合成一个。
+- 主题除了颜色，还能换形状、边框、阴影、图标、背景、雷达样式、字体和动画，也可以在「常规」页逐项换成自己的图片并导出分享。商店有了分类和第一批主题，AI 助手也能查看和应用主题。
+- 四种联网方式改用直白的名字并配图：「上网和 AirDrop 同时用」「传文件时才开 AirDrop」「只用 AirDrop」「关闭 AirDrop」（#749）。
+- 双击就能安装模块和主题；拖文件、右键菜单用同一个发送窗口；传输历史在主窗口里打开；触屏会弹出触摸键盘。感谢 @loikuan 的详细反馈（#771）。
+
+#### AirDrop 与网卡
+
+- AirDrop 启动完成后才显示就绪。苹果设备切换蓝牙地址时更少从列表里消失，发送重试和同步也有改进；蓝牙广播位不足的电脑也能被 iPhone 看到（#720、#725、#726、#730、#760，感谢 @yanritian）。
+- **Intel**：AC 9560（8086:A370）可以边连 Wi-Fi 边用 AirDrop，实验性（#799，感谢 @tfytdyit）；新增 AC 9260（8086:2526），传文件时才开 AirDrop（#777，感谢 @huangkezhe）；BE200 改进发送大文件时的掉速和网页变慢；BE201 默认启用聚合发送，减少空闲时的鼠标卡顿（#744、#751、#695、#709，感谢 @Zhanyuanium）。
+- **Realtek**：新增 USB 网卡 RTL8851BU，达到黄金级（#775、#779、#798，感谢 @WYCJames000）；修复 RTL8821CE / RTL8821CU 可能搜不到或传不了的问题（#694）。
+- **联发科**：修复部分网卡收包停滞和重复投递；附近有多台 Apple 设备时，一台省电不再影响另一台传输（#721–#723、#783，感谢 @Starship30）。
+- **高通**：WCN7850 新增 80001EAC 板卡，修复每次启用都会漏掉大量内存的问题（#743、#766，感谢 @linyusenzz）。
+- 高通和联发科网卡按所在国家或地区自动选择 AirDrop 起始信道（#758，感谢 @chn-mx）。
+
+#### 联网与归还
+
+- 异常关机后，开机时会检查并尝试归还网卡。静态 IP、DNS 和高级属性按网卡保存并恢复；插着网线时，传完文件也会连回之前的 Wi-Fi（#719、#718、#727、#779）。
+- 同时用模式沿用 Windows 的公用 / 专用网络设置，也可以自己选；Clash 联动进程退出后自动恢复（#757，感谢 @gavinzhangth）。Radmin VPN 不再被当成有线网络（#753，感谢 @Shigz007）。
+
+#### 安卓互传与文件
+
+- **小米互传**：同账号手机没出现时会通过蓝牙找到它；自动优先使用 Wi-Fi；「所有人」模式发送大文件不再中途断开（#800、#746、#761，感谢 @elysia703、@bighamx、@yanritian）。
+- **互传联盟 v1**：电脑发送时会创建真正的 Wi-Fi Direct 热点，手机没连上会自动重发连接信息，修复荣耀手机上的电脑名乱码（#735、#739、#750，感谢 @TongWei-TV）。
+- HEIC 转 JPG 保留拍摄时间、相机信息、地点和广色域颜色；新增「照片转 JPEG、视频保留原格式」（#790、#793、#724，感谢 @Everyone-Woohoo）。拍摄地点会一起写进 JPG，转发前请留意。
+- 安装时如果系统拒绝导入驱动证书，会自动换一种方式重试；固件下载失败时，日志写明地址和原因（#787、#762）。
 
 ### English
 
-- **The nekodrop wordmark in the title bar follows the weight of the theme**: the default look has thin lines, so the word is thinner, smaller and softer there. Themes with thick borders, such as the pixel ones, keep the bold word, and the rest fall in between.
-- **The transfer speed on the radar is no longer cut off**: when there is no room for it under a device, only the progress is shown, such as "Sending 42%". The list view still shows the speed.
+**Upgrading from v3.6.5** brings together the previews v3.6.6 to v3.7.3 and this release.
+
+#### New in this release
+
+- **The wordmark follows the weight of the theme**: the default look has thin lines, so the word in the title bar is thinner, smaller and softer. Themes with thick borders, such as the pixel ones, use the bold word, and the rest fall in between.
+- **The transfer speed on the radar is no longer cut off**: when there is no room under a device, only the progress is shown. The list view still shows the speed.
+- **A safer hand-back of the card** (#804, #806, thanks @YoungSx): when the original driver is in place but did not start, nekodrop restarts the device instead of installing the driver again. If an MT7921 or MT7922 reports only while stopping that it dropped off the bus, that is remembered too: nekodrop leaves the card alone, asks you to unplug the power, and carries on once the card is back.
+
+#### Interface and themes
+
+- The icon and name in the title bar are now one animated wordmark. Its two o's are cat eyes that show starting, ready, transfers, success, failure and pauses. Click it for a single menu that replaces the former two.
+- Themes can change shapes, outlines, shadows, icons, backgrounds, the radar, font and motion as well as colours. In Settings → General you can swap single items for your own pictures and export the result. The store has categories and its first themes, and AI assistants can list and apply themes.
+- The four networking modes have plain names and a picture each: Wi-Fi and AirDrop together, AirDrop only when sharing, AirDrop only, and AirDrop off (#749).
+- Double-click a module or theme to install it. Dropped files and the right-click menu share one send window, history opens in the main window, and touch screens bring up the touch keyboard. Thanks @loikuan for the detailed report (#771).
+
+#### AirDrop and Wi-Fi cards
+
+- nekodrop shows ready only once AirDrop has started. Apple devices disappear less often when their Bluetooth address changes, retries and synchronization are better, and iPhones also see PCs with little room for Bluetooth adverts (#720, #725, #726, #730, #760, thanks @yanritian).
+- **Intel:** The AC 9560 (8086:A370) can stay on Wi-Fi during AirDrop, experimental (#799, thanks @tfytdyit). New: AC 9260 (8086:2526) with AirDrop only when sharing (#777, thanks @huangkezhe). BE200 slows down less on large sends and keeps web pages quicker. BE201 sends aggregated frames by default and causes less idle mouse lag (#744, #751, #695, #709, thanks @Zhanyuanium).
+- **Realtek:** New USB card RTL8851BU, rated Gold (#775, #779, #798, thanks @WYCJames000). Fixed RTL8821CE / RTL8821CU not being found or failing to transfer (#694).
+- **MediaTek:** Fixed receive stalls and duplicate packets on some cards. With several Apple devices nearby, one saving power no longer affects a transfer with another (#721–#723, #783, thanks @Starship30).
+- **Qualcomm:** WCN7850 adds the 80001EAC board and no longer leaks a large amount of memory at each start (#743, #766, thanks @linyusenzz).
+- Qualcomm and MediaTek cards pick the AirDrop starting channel from your country or region (#758, thanks @chn-mx).
+
+#### Networking and hand-back
+
+- After an unclean shutdown, nekodrop checks at startup and tries to return the card. Static IP, DNS and advanced properties are saved and restored per card, and a PC with a cable plugged in also goes back to its Wi-Fi after a transfer (#719, #718, #727, #779).
+- With Wi-Fi and AirDrop together, the connection keeps the Public or Private setting from Windows, or your own choice. The Clash helper restarts by itself (#757, thanks @gavinzhangth). Radmin VPN no longer counts as a wired connection (#753, thanks @Shigz007).
+
+#### Android sharing and files
+
+- **Xiaomi Share:** Finds a same-account phone over Bluetooth when it is missing, prefers Wi-Fi automatically, and no longer drops large files in Everyone mode (#800, #746, #761, thanks @elysia703, @bighamx, @yanritian).
+- **MTA v1:** Sending from the PC sets up a real Wi-Fi Direct group and offers the details again when the phone has not joined. Fixed the garbled PC name on Honor phones (#735, #739, #750, thanks @TongWei-TV).
+- HEIC to JPG keeps the capture time, camera details, location and wide colours, and a new mode converts photos to JPEG while videos keep their format (#790, #793, #724, thanks @Everyone-Woohoo). The location is part of the JPG, so check before you pass one on.
+- Setup retries another way when Windows refuses the driver certificate, and the log names the address and reason when a firmware download fails (#787, #762).
 
 ## v3.7.3 (Preview / 预览版)
 

@@ -70,7 +70,7 @@
   <sub>Matériel réel : iPhone d'origine (sans app) ↔ Windows 11 avec Intel AX201 intégré, Wi-Fi connecté en continu.</sub>
 </p>
 
-**[v3.6.5 · Nouveautés depuis la version 3.6.0](../../CHANGELOG.md)**
+**[v3.7.4 · Nouveautés depuis la version 3.6.5](../../CHANGELOG.md)**
 
 ## Une application, six protocoles de partage
 
