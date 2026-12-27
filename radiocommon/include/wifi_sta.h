@@ -223,7 +223,7 @@ private:
   uint64_t _ap_heard_us = 0, _silence_probe_us = 0;
   bool _ap_heard_running = false;
   /* TAP media watchdog: tap_failed count at the last re-assert attempt. */
-  unsigned _tap_reassert_failed = 0;
+  uint64_t _tap_reassert_failed = 0;
   uint64_t _tap_reassert_wfail = 0;
   uint64_t _tap_reassert_at = 0;
   unsigned _action_logged = 0; /* the AP's action frames, logged for the first few */
