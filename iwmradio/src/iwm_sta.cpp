@@ -239,20 +239,16 @@ bool IwmDevice::sta_unprotect_session() {
 }
 
 bool IwmDevice::send_sta_lq() {
-  iwm_lq_cmd cmd{};
-  cmd.sta_id = IWM_STATION_ID;
-  const uint8_t tx_ant = valid_tx_ant();
-  const uint8_t ss = (tx_ant & 1u) ? 1u : 2u;
-  cmd.single_stream_ant_msk = ss;
-  cmd.dual_stream_ant_msk = ss;
-  cmd.agg_time_limit = htole16(4000);
-  cmd.agg_disable_start_th = 3;
-  cmd.agg_frame_cnt_limit = 1;
-  const uint32_t rate = 0x0Du | (uint32_t(ss) << IWM_RATE_MCS_ANT_POS);
-  for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; i++) cmd.rs_table[i] = htole32(rate);
-  const int err = send_cmd(IWM_LQ_CMD, &cmd, sizeof(cmd), false, nullptr);
-  if (err) _log("station: LQ_CMD refused (" + std::to_string(err) + ")");
-  return err == 0;
+  /* Same rate ladder + agg_frame_cnt_limit 63 as the AWDL aggregate station
+   * (send_peer_lq_cmd). The old table was one legacy 6 Mb/s entry with
+   * agg_frame_cnt_limit = 1: firmware could never aggregate TX, so every
+   * Windows TCP ACK cost its own TXOP (~2600/s while downloading, ~25% of
+   * the airtime). */
+  const bool vht80 = _sta_params.vht && _sta_params.width >= 80;
+  const bool mimo2 = _sta_params.mimo;
+  const bool ok = send_peer_lq_cmd(IWM_STATION_ID, vht80, mimo2);
+  if (!ok) _log("station: LQ_CMD refused");
+  return ok;
 }
 
 bool IwmDevice::sta_install_key(bool group, unsigned key_index, const uint8_t key[16]) {
@@ -464,7 +460,7 @@ bool IwmDevice::sta_tx_has_room() const {
   return r.queued + 2 < IWM_TX_RING_COUNT;
 }
 
-int IwmDevice::sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt) {
+int IwmDevice::sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, bool kick) {
   if (!sta_tx_has_room()) return -1;
   const uint8_t type = len >= 2 ? (frame[0] & 0x0c) : 0x08;
   const bool mgmt = type == 0x00;
@@ -476,12 +472,12 @@ int IwmDevice::sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate
       else if (tid == 5) ac = IWM_AC_VI;
       else if (tid == 1 || tid == 2) ac = IWM_AC_BK;
     }
-    return sta_tx_frame(frame, len, rate, encrypt, ac) ? 0 : -1;
+    return sta_tx_frame(frame, len, rate, encrypt, ac, kick) ? 0 : -1;
   }
   return -1;
 }
 
-bool IwmDevice::sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, uint8_t ac) {
+bool IwmDevice::sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, uint8_t ac, bool kick) {
   if (!_sta_active || _fw_error || len < 24 || len > 2304) return false;
   if (ac >= IWM_AC_NUM) ac = IWM_AC_BE;
   TxRing &ring = _sta_q[ac];
@@ -625,8 +621,29 @@ bool IwmDevice::sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rat
                   (unsigned long long)cmd_buf.pa, (unsigned long long)pay_buf.pa);
     _log("station: TXDUMP " + hx + tfb);
   }
-  wr(IWM_HBUS_TARG_WRPTR, (uint32_t(ring.qid) << 8) | ring.cur);
+  if (kick) {
+    MemoryBarrier();
+    wr(IWM_HBUS_TARG_WRPTR, (uint32_t(ring.qid) << 8) | ring.cur);
+  } else {
+    /* WifiStation::flush_tx() batches frames and calls sta_kick_tx() once:
+     * one regproxy doorbell write per frame cost ~1600 DeviceIoControl/s on
+     * download (Windows' TCP ACKs). */
+    _sta_tx_kick_mask |= static_cast<uint8_t>(1u << ac);
+  }
   return true;
+}
+
+void IwmDevice::sta_kick_tx() {
+  const uint8_t mask = _sta_tx_kick_mask;
+  if (!mask) return;
+  _sta_tx_kick_mask = 0;
+  if (!_sta_active || _fw_error) return;
+  MemoryBarrier();
+  for (unsigned ac = 0; ac < IWM_AC_NUM; ac++) {
+    if (!(mask & (1u << ac))) continue;
+    const TxRing &ring = _sta_q[ac];
+    wr(IWM_HBUS_TARG_WRPTR, (uint32_t(ring.qid) << 8) | ring.cur);
+  }
 }
 
 bool IwmDevice::sta_do_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window) {
@@ -759,6 +776,9 @@ void IwmDevice::sta_teardown(bool full) {
   if (!_fw_error) dump_fw_error();
   _sta_ba_pending.clear();
   if (_fw_error) {
+    _sta_agg_active = false;
+    _sta_agg_queue_enabled = false;
+    reset_tx_ring(_sta_aggq);
     _sta_active = false;
     _sta_assoc = false;
     _sta_time_event_active = false;
@@ -774,6 +794,7 @@ void IwmDevice::sta_teardown(bool full) {
   for (unsigned tid = 0; tid < 8; tid++) {
     if ((_sta_ba_tids >> tid) & 1) sta_do_remove_rx_ba(tid);
   }
+  if (_sta_agg_active || _sta_agg_queue_enabled) sta_tx_agg_enable(false);
   if (_sta_active || _sta_mac_added) {
     if (_sta_active) {
       for (unsigned i = 0; i < IWM_AC_NUM; i++)
@@ -822,4 +843,211 @@ void IwmDevice::sta_leave() {
   _sta_active = false;
   _sta_assoc = false;
   sta_teardown(true);
+}
+
+/* ---- Station TX A-MPDU aggregation on TID 0 (DQA queue 11) ----
+ * Mirrors the AWDL aggregate queue (queue 10) in iwm.cpp: an aggregating SCD
+ * queue bound to TID 0 whose frames the firmware packs into A-MPDUs until
+ * agg_frame_cnt_limit (63) or agg_time_limit. The host negotiated the TX
+ * Block Ack with the AP (wifi_sta.cpp) and stamped sequence numbers itself
+ * (transmit_qos_agg), so TX_CMD goes out without SEQ_CTL and with STA_RATE so
+ * the LQ rate ladder applies. */
+
+bool IwmDevice::sta_tx_agg_setup() {
+  if (!_sta_active || !_sta_assoc || !healthy()) return false;
+  reset_tx_ring(_sta_aggq);
+  _sta_agg_seq = 0;
+  return true;
+}
+
+bool IwmDevice::sta_tx_agg_flush() {
+  if (!_sta_agg_queue_enabled || !healthy()) {
+    _sta_aggq.tail = _sta_aggq.cur;
+    _sta_aggq.queued = 0;
+    return true;
+  }
+  iwm_tx_path_flush_cmd_v1 cmd{};
+  cmd.queues_ctl = htole32(1u << _sta_aggqid);
+  cmd.flush_ctl = htole16(IWM_DUMP_TX_FIFO_FLUSH);
+  const int err = send_cmd(IWM_TXPATH_FLUSH, &cmd, sizeof(cmd), false);
+  while (_sta_aggq.tail != _sta_aggq.cur) {
+    reset_sched(_sta_aggqid, _sta_aggq.tail, IWM_STATION_ID);
+    _sta_aggq.tail = static_cast<uint16_t>((_sta_aggq.tail + 1u) % IWM_TX_RING_COUNT);
+  }
+  _sta_aggq.queued = 0;
+  return err == 0;
+}
+
+bool IwmDevice::sta_tx_agg_enable(bool on) {
+  if (!_sta_active || !healthy()) {
+    if (!on) {
+      _sta_agg_active = false;
+      _sta_agg_queue_enabled = false;
+      reset_tx_ring(_sta_aggq);
+    }
+    return !on;
+  }
+  if (on) {
+    if (_sta_agg_active) return true;
+    reset_tx_ring(_sta_aggq);
+    if (!enable_txq(IWM_STATION_ID, _sta_aggqid, IWM_TX_FIFO_BE, static_cast<uint16_t>(_sta_agg_seq & 0x0FFFu), 0, 1)) {
+      _log("station: TX agg enable_txq qid=" + std::to_string(_sta_aggqid) + " refused");
+      return false;
+    }
+    _sta_agg_queue_enabled = true;
+    iwm_add_sta_cmd cmd{};
+    cmd.sta_id = IWM_STATION_ID;
+    cmd.mac_id_n_color = htole32(kStaMacId);
+    cmd.add_modify = IWM_STA_MODE_MODIFY;
+    cmd.modify_mask = IWM_STA_MODIFY_QUEUES | IWM_STA_MODIFY_TID_DISABLE_TX;
+    /* Keep the station's four AC queues (5..8) and add the aggregate queue. */
+    cmd.tfd_queue_msk = htole32((0xfu << IWM_DQA_MIN_MGMT_QUEUE) | (1u << _sta_aggqid));
+    cmd.tid_disable_tx = htole16(0xFFFEu); /* enable TID 0 TX A-MPDU */
+    uint32_t st = IWM_ADD_STA_SUCCESS;
+    const int err = send_cmd_status(IWM_ADD_STA, &cmd, sizeof(cmd), &st);
+    if (err || (st & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
+      _log("station: TX agg ADD_STA enable failed err=" + std::to_string(err) + " status=" + sta_hex32(st));
+      disable_txq(IWM_STATION_ID, _sta_aggqid, 0);
+      _sta_agg_queue_enabled = false;
+      return false;
+    }
+    _sta_agg_active = true;
+    _log("station: TX agg queue " + std::to_string(_sta_aggqid) + " enabled (TID 0, seq " +
+         std::to_string(_sta_agg_seq) + ")");
+    return true;
+  }
+  if (!_sta_agg_active && !_sta_agg_queue_enabled) return true;
+  if (_sta_agg_queue_enabled) sta_tx_agg_flush();
+  {
+    /* Disable TID 0 TX A-MPDU first (without IWM_STA_MODIFY_QUEUES), then
+     * disable SCD queue 11 — same order the AWDL path needs on 9000 DQA. */
+    iwm_add_sta_cmd cmd{};
+    cmd.sta_id = IWM_STATION_ID;
+    cmd.mac_id_n_color = htole32(kStaMacId);
+    cmd.add_modify = IWM_STA_MODE_MODIFY;
+    cmd.modify_mask = IWM_STA_MODIFY_TID_DISABLE_TX;
+    cmd.tid_disable_tx = htole16(0xFFFFu);
+    uint32_t st = IWM_ADD_STA_SUCCESS;
+    send_cmd_status(IWM_ADD_STA, &cmd, sizeof(cmd), &st);
+  }
+  if (_sta_agg_queue_enabled) disable_txq(IWM_STATION_ID, _sta_aggqid, 0);
+  _sta_agg_active = false;
+  _sta_agg_queue_enabled = false;
+  reset_tx_ring(_sta_aggq);
+  return true;
+}
+
+int IwmDevice::sta_transmit_agg(const uint8_t *frame, size_t len, bool encrypt, bool kick) {
+  if (!_sta_active || _fw_error || !_sta_agg_active || !_sta_agg_queue_enabled) return -1;
+  if (!frame || len < 26 || len > 2304) return -1;
+  if (_sta_aggq.queued >= IWM_TX_RING_COUNT - 4) return -1;
+  if (!_sta_aggq.desc) return -1;
+
+  const size_t hdrlen = sta_hdrlen(frame, len);
+  if (hdrlen < 26 || hdrlen > len) return -1;
+  const bool protected_frame = (frame[1] & 0x40) != 0;
+  const bool do_encrypt = encrypt && protected_frame;
+
+  uint8_t full[2304 + 8];
+  size_t tx_hdrlen = hdrlen;
+  size_t full_len = len;
+  uint8_t key16[16]{};
+  if (do_encrypt) {
+    if (!_sta_ptk_valid) return -1;
+    std::memcpy(key16, _sta_ptk, 16);
+    const uint64_t pn = ++_sta_ptk_pn;
+    full[hdrlen + 0] = uint8_t(pn);
+    full[hdrlen + 1] = uint8_t(pn >> 8);
+    full[hdrlen + 2] = 0;
+    full[hdrlen + 3] = 0x20;
+    full[hdrlen + 4] = uint8_t(pn >> 16);
+    full[hdrlen + 5] = uint8_t(pn >> 24);
+    full[hdrlen + 6] = uint8_t(pn >> 32);
+    full[hdrlen + 7] = uint8_t(pn >> 40);
+    std::memcpy(full, frame, hdrlen);
+    std::memcpy(full + hdrlen + 8, frame + hdrlen, len - hdrlen);
+    tx_hdrlen = hdrlen + 8;
+    full_len = len + 8;
+  } else {
+    std::memcpy(full, frame, len);
+  }
+  /* The sequence number is ours (no TX_CMD_FLG_SEQ_CTL); keep it aligned
+   * with the SCD queue's SSN started at sta_tx_agg_enable(). */
+  const uint16_t sc = static_cast<uint16_t>((_sta_agg_seq & 0x0FFFu) << 4);
+  full[22] = static_cast<uint8_t>(sc & 0xFFu);
+  full[23] = static_cast<uint8_t>(sc >> 8);
+
+  const uint16_t idx = _sta_aggq.cur;
+  DmaBuf cmd_buf = _sta_aggq.cmd_buf[idx];
+  DmaBuf pay_buf = _sta_aggq.tx_payload[idx];
+  if (!cmd_buf || !pay_buf) return -1;
+  auto *devcmd = reinterpret_cast<iwm_device_cmd *>(cmd_buf.va);
+  std::memset(devcmd, 0, sizeof(iwm_cmd_header) + sizeof(iwm_tx_cmd) + tx_hdrlen + 4);
+  devcmd->hdr.code = IWM_TX_CMD;
+  devcmd->hdr.flags = 0;
+  devcmd->hdr.idx = static_cast<uint8_t>(idx);
+  devcmd->hdr.qid = _sta_aggq.qid;
+
+  auto *tx = reinterpret_cast<iwm_tx_cmd *>(devcmd->data);
+  tx->len = htole16(static_cast<uint16_t>(full_len));
+  tx->sta_id = IWM_STATION_ID;
+  tx->tid_tspec = 0; /* TID 0 QoS data */
+  tx->initial_rate_index = 0;
+  tx->life_time = htole32(IWM_TX_CMD_LIFE_TIME_INFINITE);
+  tx->rts_retry_limit = 7;
+  tx->data_retry_limit = 15;
+  if (do_encrypt) {
+    tx->sec_ctl = IWM_TX_CMD_SEC_CCM;
+    std::memcpy(tx->key, key16, 16);
+  }
+  uint32_t flags = IWM_TX_CMD_FLG_ACK | IWM_TX_CMD_FLG_STA_RATE;
+  const uint64_t scratch_pa = cmd_buf.pa + sizeof(iwm_cmd_header) + offsetof(iwm_tx_cmd, scratch);
+  tx->dram_lsb_ptr = htole32(static_cast<uint32_t>(scratch_pa & 0xFFFFFFFFu));
+  tx->dram_msb_ptr = iwm_get_dma_hi_addr(scratch_pa);
+
+  constexpr size_t tbk0 = 20; /* matches kTxTb0Size in iwm.cpp */
+  const size_t raw_tb1 = sizeof(iwm_cmd_header) + sizeof(iwm_tx_cmd) + tx_hdrlen - tbk0;
+  const size_t tb1_len = (raw_tb1 + 3u) & ~size_t(3u);
+  if (tb1_len != raw_tb1) {
+    flags |= IWM_TX_CMD_FLG_MH_PAD;
+    tx->offload_assist |= htole16(IWM_TX_CMD_OFFLD_PAD);
+  }
+  tx->tx_flags = htole32(flags);
+
+  std::memcpy(devcmd->data + sizeof(iwm_tx_cmd), full, tx_hdrlen);
+  const size_t body_len = full_len - tx_hdrlen;
+  if (body_len > 0) std::memcpy(pay_buf.va, full + tx_hdrlen, body_len);
+
+  auto *descs = reinterpret_cast<iwm_tfd *>(_sta_aggq.desc.va);
+  iwm_tfd &d = descs[idx];
+  std::memset(&d, 0, sizeof(d));
+  d.tbs[0].lo = htole32(static_cast<uint32_t>(cmd_buf.pa & 0xFFFFFFFFu));
+  d.tbs[0].hi_n_len = htole16(static_cast<uint16_t>(iwm_get_dma_hi_addr(cmd_buf.pa) | (tbk0 << 4)));
+  const uint64_t tb1_pa = cmd_buf.pa + tbk0;
+  d.tbs[1].lo = htole32(static_cast<uint32_t>(tb1_pa & 0xFFFFFFFFu));
+  d.tbs[1].hi_n_len = htole16(static_cast<uint16_t>(iwm_get_dma_hi_addr(tb1_pa) | (tb1_len << 4)));
+  if (body_len > 0) {
+    d.tbs[2].lo = htole32(static_cast<uint32_t>(pay_buf.pa & 0xFFFFFFFFu));
+    d.tbs[2].hi_n_len = htole16(static_cast<uint16_t>(iwm_get_dma_hi_addr(pay_buf.pa) | (body_len << 4)));
+    d.num_tbs = 3;
+  } else {
+    d.num_tbs = 2;
+  }
+  MemoryBarrier();
+
+  /* The BC table entry must include the 8-byte MIC the firmware appends. */
+  const uint16_t bc_len = static_cast<uint16_t>(full_len + (do_encrypt ? 8 : 0));
+  update_sched(_sta_aggq.qid, idx, IWM_STATION_ID, bc_len);
+  _sta_aggq.cur = static_cast<uint16_t>((_sta_aggq.cur + 1u) % IWM_TX_RING_COUNT);
+  _sta_aggq.queued++;
+  _sta_agg_seq = static_cast<uint16_t>((_sta_agg_seq + 1u) & 0x0FFFu);
+  _sta_agg_submitted++;
+  if (kick) sta_kick_tx_agg();
+  return 0;
+}
+
+void IwmDevice::sta_kick_tx_agg() {
+  if (!_sta_agg_queue_enabled || !healthy()) return;
+  MemoryBarrier();
+  wr(IWM_HBUS_TARG_WRPTR, (uint32_t(_sta_aggq.qid) << 8) | _sta_aggq.cur);
 }
