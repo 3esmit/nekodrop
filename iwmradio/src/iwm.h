@@ -70,6 +70,12 @@ public:
   bool set_mac_address(const uint8_t mac[6]);
   bool set_country(const std::string &alpha2);
 
+  /* Firmware UMAC scan (Wi-Fi list while the listener / station stays up). */
+  bool umac_scan(const uint8_t *ssid, size_t ssid_len);
+  bool scan_running() const { return _scan_running; }
+  bool take_scan_complete();
+  void scan_abort();
+
   /* RX Block Ack (ADDBA) session management and promiscuous filter toggle.
    * Must be called outside the poll() callback (sends synchronous FW commands). */
   bool add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uint16_t window, uint8_t token);
@@ -275,6 +281,7 @@ private:
   bool send_mac_power();
   bool send_time_quota();
   bool disable_beacon_filter();
+  bool send_scan_config();
 
   /* Wi-Fi station helpers (BSS_STA on MAC 1/0 sharing PHY 0 with the listener) */
   bool send_mac_ctxt_sta(uint32_t action, const StaParams &p, bool associated, uint16_t aid, uint16_t bi,
@@ -457,6 +464,9 @@ private:
   StaParams _sta_params{};
   bool _sta_active = false;
   bool _sta_assoc = false;
+  bool _scan_running = false;
+  bool _scan_done = false;
+  uint32_t _scan_uid = 0;
   bool _sta_mac_added = false;
   bool _sta_binding_added = false;
   bool _sta_leave_pending = false;
