@@ -1244,41 +1244,61 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
         const auto *ba = reinterpret_cast<const iwm_ba_notif *>(pay);
         const uint16_t flow = le16toh(ba->scd_flow);
         if (flow == _aggqid && _agg_queue_enabled) {
-          const uint16_t next_tail = static_cast<uint16_t>(le16toh(ba->scd_ssn) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t advance = static_cast<uint16_t>((next_tail - _aggq.tail) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t reclaim = advance <= _aggq.queued ? advance : _aggq.queued;
-          for (uint16_t k = 0; k < reclaim; k++) {
-            const uint16_t slot_idx = _aggq.tail;
-            reset_sched(_aggqid, slot_idx, _agg_sta_id);
-            _aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
-            _aggq.queued--;
-          }
-          if (advance > reclaim) {
-            /* Firmware's SSN moved past everything we thought was queued (e.g.
-             * after a wrap at a full ring). Reclaim all tracked entries and
-             * resync the ring pointers to the firmware's SSN instead of
-             * skipping reclamation forever. */
-            _aggq.tail = next_tail;
-            _aggq.cur = next_tail;
-            _aggq.queued = 0;
+          /* Compare the full 12-bit SSN against the oldest in-flight sequence.
+           * A delta in the upper half of the sequence space is a stale or
+           * duplicate BA_NOTIF for an already-reclaimed frame: ignore it so
+           * the tracked in-flight entries are not discarded. */
+          const uint16_t ssn = static_cast<uint16_t>(le16toh(ba->scd_ssn) & 0x0FFFu);
+          const uint16_t tail_seq = static_cast<uint16_t>((_agg_seq - _aggq.queued) & 0x0FFFu);
+          const uint16_t delta = static_cast<uint16_t>((ssn - tail_seq) & 0x0FFFu);
+          if (delta < 0x0800u) {
+            const uint16_t next_tail = static_cast<uint16_t>(ssn & (IWM_TX_RING_COUNT - 1u));
+            if (delta <= _aggq.queued) {
+              for (uint16_t k = 0; k < delta; k++) {
+                const uint16_t slot_idx = _aggq.tail;
+                reset_sched(_aggqid, slot_idx, _agg_sta_id);
+                _aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
+                _aggq.queued--;
+              }
+            } else {
+              /* Firmware SSN is ahead of every tracked entry; reclaim what we
+               * still track and resync ring, cursor and sequence to firmware. */
+              while (_aggq.queued > 0) {
+                reset_sched(_aggqid, _aggq.tail, _agg_sta_id);
+                _aggq.tail = static_cast<uint16_t>((_aggq.tail + 1u) % IWM_TX_RING_COUNT);
+                _aggq.queued--;
+              }
+              _aggq.tail = next_tail;
+              _aggq.cur = next_tail;
+              _agg_seq = ssn;
+            }
           }
           _agg_stats.notifs++;
           _agg_stats.txed += ba->txed;
           _agg_stats.acked += ba->txed_2_done;
         } else if (flow == _sta_aggqid && _sta_agg_queue_enabled) {
-          const uint16_t next_tail = static_cast<uint16_t>(le16toh(ba->scd_ssn) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t advance = static_cast<uint16_t>((next_tail - _sta_aggq.tail) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t reclaim = advance <= _sta_aggq.queued ? advance : _sta_aggq.queued;
-          for (uint16_t k = 0; k < reclaim; k++) {
-            const uint16_t slot_idx = _sta_aggq.tail;
-            reset_sched(_sta_aggqid, slot_idx, IWM_STATION_ID);
-            _sta_aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
-            _sta_aggq.queued--;
-          }
-          if (advance > reclaim) {
-            _sta_aggq.tail = next_tail;
-            _sta_aggq.cur = next_tail;
-            _sta_aggq.queued = 0;
+          const uint16_t ssn = static_cast<uint16_t>(le16toh(ba->scd_ssn) & 0x0FFFu);
+          const uint16_t tail_seq = static_cast<uint16_t>((_sta_agg_seq - _sta_aggq.queued) & 0x0FFFu);
+          const uint16_t delta = static_cast<uint16_t>((ssn - tail_seq) & 0x0FFFu);
+          if (delta < 0x0800u) {
+            const uint16_t next_tail = static_cast<uint16_t>(ssn & (IWM_TX_RING_COUNT - 1u));
+            if (delta <= _sta_aggq.queued) {
+              for (uint16_t k = 0; k < delta; k++) {
+                const uint16_t slot_idx = _sta_aggq.tail;
+                reset_sched(_sta_aggqid, slot_idx, IWM_STATION_ID);
+                _sta_aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
+                _sta_aggq.queued--;
+              }
+            } else {
+              while (_sta_aggq.queued > 0) {
+                reset_sched(_sta_aggqid, _sta_aggq.tail, IWM_STATION_ID);
+                _sta_aggq.tail = static_cast<uint16_t>((_sta_aggq.tail + 1u) % IWM_TX_RING_COUNT);
+                _sta_aggq.queued--;
+              }
+              _sta_aggq.tail = next_tail;
+              _sta_aggq.cur = next_tail;
+              _sta_agg_seq = ssn;
+            }
           }
           _sta_agg_notifs++;
           _sta_agg_txed += ba->txed;
