@@ -47,7 +47,7 @@ fn decode(mut s: &str) -> Option<String> {
             "gt" => '>',
             "quot" => '"',
             "apos" => '\'',
-            e if e.starts_with("#") => char::from_u32(u32::from_str_radix(&e[2..], 16).ok()?)?,
+            e if e.starts_with("#x") => char::from_u32(u32::from_str_radix(&e[2..], 16).ok()?)?,
             e if e.starts_with('#') => char::from_u32(e[1..].parse().ok()?)?,
             _ => return None,
         });
@@ -880,7 +880,7 @@ pub fn selftest() {
         passphrase: Some("pass1234".into()),
         ..Default::default()
     };
-    assert_eq!(sta_text(&station,"{TAP}",true,false,"AA").unwrap(),"ssid=Test\r\nbssid=00:11:22:33:44:55\r\nchannel=36\r\ntap={TAP}\r\nba=1\r\ntap_writers=1\r\nhe=0\r\npassphrase=pass1234\r\n");
+    assert_eq!(sta_text(&station,"{TAP}",true,false,"AA").unwrap(),"ssid=Test\r\nbssid=00:11:22:33:44:55\r\nchannel=36\r\ntap={TAP}\r\nba=1\r\ntap_writers=1\r\nhe=0\r\nmac=AA\r\npassphrase=pass1234\r\n");
     let mixed = WlanNetwork { windows_gcmp256: true, ..station.clone() };
     assert_eq!(unjoinable(&mixed), None);
     assert!(sta_text(&mixed, "tap", false, false, "").unwrap().contains("windows_gcmp256=1\r\n"));
