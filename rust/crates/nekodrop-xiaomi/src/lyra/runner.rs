@@ -125,18 +125,26 @@ pub(super) fn load(rx: bool) -> Result<Account> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
         .join("nekodrop");
     let sender = Account::load(root.join("xiaomi-account"))?;
-    if rx && root.join("xiaomi-account-receive/device.json").is_file() {
-        let receiver = Account::load(root.join("xiaomi-account-receive"))?;
-        return matching_receiver(&sender, receiver);
+    if !rx {
+        return Ok(sender);
     }
-    ensure(!rx || sender.kind == 21, "register receive identity first")?;
-    Ok(sender)
+    let dir = root.join("xiaomi-account-receive");
+    let receiver = if dir.join("device.json").is_file() {
+        Account::load(dir)
+    } else {
+        Err("register receive identity first".into())
+    };
+    select_receiver(sender, receiver)
 }
 
-// Separate receiver registration can finish after a new sender signs in.
-fn matching_receiver(sender: &Account, receiver: Account) -> Result<Account> {
-    ensure(receiver.kind == 21 && receiver.uid == sender.uid, "invalid receiver identity")?;
-    Ok(receiver)
+// Match core's try_load_receive: only a type 21 sender can double as a receiver.
+fn select_receiver(sender: Account, receiver: Result<Account>) -> Result<Account> {
+    match receiver {
+        Ok(account) if account.kind == 21 && account.uid == sender.uid => Ok(account),
+        _ if sender.kind == 21 => Ok(sender),
+        Ok(_) => Err("invalid receiver identity".into()),
+        Err(err) => Err(err),
+    }
 }
 const SETUP: Duration = Duration::from_secs(55);
 async fn transmit(job: Job, endpoint: SocketAddrV4, paths: Vec<PathBuf>, leaf: Option<Arc<[u8]>>) -> Result<&'static str> {
@@ -622,19 +630,39 @@ fn public_advertisement_is_discoverable() {
 mod discovery_tests {
     use super::*;
 
+    fn identity(uid: &str, kind: u64, id: &str) -> Account {
+        let mut account = Account::fixture();
+        account.uid = uid.into();
+        account.kind = kind;
+        account.full = id.into();
+        account
+    }
+
     #[test]
-    fn account_switch_rejects_previous_receiver() {
-        let mut sender = Account::fixture();
-        sender.uid = "current".into();
-        let receiver = |uid: &str, kind| {
-            let mut account = Account::fixture();
-            account.uid = uid.into();
-            account.kind = kind;
-            account
-        };
-        assert!(matching_receiver(&sender, receiver("previous", 21)).is_err());
-        assert!(matching_receiver(&sender, receiver("current", 4)).is_err());
-        assert!(matching_receiver(&sender, receiver("current", 21)).is_ok());
+    fn receiver_prefers_matching_registration_even_for_type_21_sender() {
+        for kind in [4, 21] {
+            let sender = identity("current", kind, "sender");
+            let receiver = identity("current", 21, "receiver");
+            assert_eq!(select_receiver(sender, Ok(receiver)).unwrap().full, "receiver");
+        }
+    }
+
+    #[test]
+    fn receiver_falls_back_only_to_type_21_sender() {
+        for kind in [4, 21] {
+            for receiver in [
+                Err("unreadable receiver".into()),
+                Ok(identity("previous", 21, "stale")),
+                Ok(identity("current", 4, "wrong type")),
+            ] {
+                let selected = select_receiver(identity("current", kind, "sender"), receiver);
+                if kind == 21 {
+                    assert_eq!(selected.unwrap().full, "sender");
+                } else {
+                    assert!(selected.is_err());
+                }
+            }
+        }
     }
 
     fn update(leaf: Option<u8>) -> Seen {
