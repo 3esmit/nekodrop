@@ -253,6 +253,8 @@ constexpr unsigned IWM_DEF_CMD_PAYLOAD_SIZE      = 320;
 constexpr uint8_t  IWM_DQA_CMD_QUEUE             = 0;
 constexpr uint8_t  IWM_DQA_AUX_QUEUE             = 1;
 constexpr uint8_t  IWM_DQA_INJECT_MONITOR_QUEUE  = 2;
+constexpr uint8_t  IWM_DQA_MIN_MGMT_QUEUE        = 5;
+constexpr uint8_t  IWM_DQA_NUM_MGMT_QUEUES       = 4;
 constexpr uint8_t  IWM_DQA_MIN_DATA_QUEUE        = 10;
 constexpr uint8_t  IWM_FIRST_AGG_TX_QUEUE        = IWM_DQA_MIN_DATA_QUEUE;
 constexpr uint8_t  IWM_CMD_QUEUE_LEGACY          = 9;
@@ -270,6 +272,7 @@ constexpr uint8_t  IWM_AUX_STA_ID                = 1;
 constexpr uint8_t  IWM_MONITOR_STA_ID            = 2;
 constexpr uint8_t  IWM_MAC_INDEX_AUX             = 4;
 constexpr uint8_t  IWM_MAX_TID_COUNT             = 8;
+constexpr uint8_t  IWM_TID_NON_QOS               = 0;
 
 /* ---- Firmware TLV & Paging Constants ---- */
 constexpr uint32_t IWM_CPU1_CPU2_SEPARATOR_SECTION = 0xFFFFCCCCu;
@@ -328,12 +331,14 @@ constexpr uint8_t IWM_ALIVE                          = 0x01;
 constexpr uint8_t IWM_REPLY_ERROR                    = 0x02;
 constexpr uint8_t IWM_INIT_COMPLETE_NOTIF            = 0x04;
 constexpr uint8_t IWM_PHY_CONTEXT_CMD                = 0x08;
+constexpr uint8_t IWM_ADD_STA_KEY                    = 0x17;
 constexpr uint8_t IWM_ADD_STA                        = 0x18;
 constexpr uint8_t IWM_REMOVE_STA                     = 0x19;
 constexpr uint8_t IWM_TX_CMD                         = 0x1C;
 constexpr uint8_t IWM_SCD_QUEUE_CFG                  = 0x1D;
 constexpr uint8_t IWM_TXPATH_FLUSH                   = 0x1E;
 constexpr uint8_t IWM_MAC_CONTEXT_CMD                = 0x28;
+constexpr uint8_t IWM_TIME_EVENT_CMD                 = 0x29;
 constexpr uint8_t IWM_BINDING_CONTEXT_CMD            = 0x2B;
 constexpr uint8_t IWM_TIME_QUOTA_CMD                 = 0x2C;
 constexpr uint8_t IWM_LQ_CMD                         = 0x4E;
@@ -397,6 +402,18 @@ static inline uint32_t IWM_FW_CMD_ID_AND_COLOR(uint32_t id, uint32_t color) {
 
 constexpr uint32_t IWM_FW_MAC_TYPE_LISTENER          = 2;
 constexpr uint32_t IWM_TSF_ID_A                      = 0;
+constexpr uint32_t IWM_FW_MAC_TYPE_BSS_STA            = 5; /* managed/STA MAC context */
+constexpr uint32_t IWM_TSF_ID_B                      = 1;
+constexpr uint8_t  IWM_STA_KEY_FLG_CCM               = 2u << 0;
+constexpr uint16_t IWM_STA_KEY_FLG_WEP_KEY_MAP       = 1u << 3;
+constexpr unsigned IWM_STA_KEY_FLG_KEYID_POS         = 8;
+constexpr uint16_t IWM_STA_KEY_FLG_KEYID_MSK         = 3u << 8;
+constexpr uint16_t IWM_STA_KEY_MULTICAST             = 1u << 14;
+constexpr uint32_t IWM_TE_BSS_STA_AGGRESSIVE_ASSOC   = 0;
+constexpr uint16_t IWM_TE_V2_NOTIF_HOST_EVENT_START  = 1u << 0;
+constexpr uint16_t IWM_TE_V2_NOTIF_HOST_EVENT_END    = 1u << 1;
+constexpr uint16_t IWM_T2_V2_START_IMMEDIATELY       = 1u << 11;
+constexpr uint8_t  IWM_TE_V2_FRAG_NONE               = 0;
 constexpr uint32_t IWM_MAC_FLG_SHORT_SLOT            = 1u << 4;
 constexpr uint32_t IWM_MAC_QOS_FLG_UPDATE_EDCA       = 1u << 0;
 constexpr uint32_t IWM_MAC_QOS_FLG_TGN               = 1u << 1;
@@ -445,6 +462,7 @@ constexpr uint32_t IWM_STA_FLG_MAX_AGG_SIZE_64K      = 3u << 19;
 constexpr uint32_t IWM_STA_FLG_MAX_AGG_SIZE_1024K    = 7u << 19;
 constexpr uint32_t IWM_STA_FLG_MAX_AGG_SIZE_MSK      = 0xFu << 19;
 constexpr uint32_t IWM_STA_FLG_AGG_MPDU_DENS_MSK     = 7u << 23;
+constexpr uint32_t IWM_STA_FLG_AGG_MPDU_DENS_8US     = 6u << 23;
 constexpr uint32_t IWM_STA_FLG_FAT_EN_20MHZ          = 0u << 26;
 constexpr uint32_t IWM_STA_FLG_FAT_EN_40MHZ          = 1u << 26;
 constexpr uint32_t IWM_STA_FLG_FAT_EN_80MHZ          = 2u << 26;
@@ -495,6 +513,11 @@ constexpr unsigned IWM_LTR_VALID_STATES_NUM          = 4;
 /* RX MPDU flags */
 constexpr uint16_t IWM_RX_MPDU_RES_STATUS_CRC_OK     = 1u << 0;
 constexpr uint16_t IWM_RX_MPDU_RES_STATUS_OVERRUN_OK = 1u << 1;
+constexpr uint16_t IWM_RX_MPDU_RES_STATUS_MIC_OK     = 1u << 6;
+constexpr uint16_t IWM_RX_MPDU_RES_STATUS_SEC_ENC_MSK = 7u << 8;
+constexpr uint16_t IWM_RX_MPDU_RES_STATUS_SEC_CCM_ENC = 2u << 8;
+constexpr uint16_t IWM_RX_MPDU_RES_STATUS_DEC_DONE   = 1u << 11;
+constexpr uint8_t  IWM_TX_CMD_SEC_CCM                = 0x02;
 constexpr uint8_t  IWM_RX_MPDU_MFLG2_PAD             = 0x20;
 constexpr uint8_t  IWM_RX_MPDU_MFLG2_AMSDU           = 0x40;
 constexpr uint8_t  IWM_RX_MPDU_AMSDU_LAST_SUBFRAME   = 0x80;
@@ -1005,6 +1028,28 @@ struct iwm_bar_frame_release {
   uint32_t ba_info;
 };
 static_assert(sizeof(iwm_bar_frame_release) == 8);
+
+struct iwm_time_event_cmd {
+  uint32_t id_and_color;
+  uint32_t action;
+  uint32_t id;
+  uint32_t apply_time;
+  uint32_t max_delay;
+  uint32_t depends_on;
+  uint32_t interval;
+  uint32_t duration;
+  uint8_t repeat;
+  uint8_t max_frags;
+  uint16_t policy;
+};
+static_assert(sizeof(iwm_time_event_cmd) == 36);
+struct iwm_time_event_resp {
+  uint32_t status;
+  uint32_t id;
+  uint32_t unique_id;
+  uint32_t id_and_color;
+};
+static_assert(sizeof(iwm_time_event_resp) == 16);
 
 struct iwm_lq_cmd {
   uint8_t sta_id;
