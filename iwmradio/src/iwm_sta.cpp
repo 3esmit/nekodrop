@@ -455,7 +455,7 @@ uint32_t IwmDevice::sta_tx_rate(const TxRate &rate) const {
 }
 
 bool IwmDevice::sta_tx_has_room() const {
-  if (!_sta_active || _fw_error) return false;
+  if (!_sta_active || _sta_leave_pending || _fw_error) return false;
   const TxRing &r = _sta_q[IWM_AC_BE];
   return r.queued + 2 < IWM_TX_RING_COUNT;
 }
@@ -467,7 +467,14 @@ int IwmDevice::sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate
   uint8_t ac = IWM_AC_BE;
   if (mgmt || type == 0x08) {
     if (!mgmt) {
-      const uint8_t tid = (frame[0] & 0x80) ? (frame[24] & 0x0f) : 0;
+      /* QoS control sits after the 24-byte base header, optional Address 4
+       * and before any HT control field; derive its offset from sta_hdrlen()
+       * instead of assuming a 24-byte header. */
+      const size_t qh = sta_hdrlen(frame, len);
+      const size_t htc = (frame[1] & 0x80) ? 4u : 0u;
+      const uint8_t tid = ((frame[0] & 0x80) && qh >= 24 + htc + 2 && qh <= len)
+                              ? (frame[qh - htc - 2] & 0x0f)
+                              : 0;
       if (tid == 6) ac = IWM_AC_VO;
       else if (tid == 5) ac = IWM_AC_VI;
       else if (tid == 1 || tid == 2) ac = IWM_AC_BK;
@@ -710,7 +717,7 @@ bool IwmDevice::sta_do_remove_rx_ba(unsigned tid) {
 }
 
 bool IwmDevice::sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window) {
-  if (!_sta_active || !_sta_assoc) return false;
+  if (!_sta_active || !_sta_assoc || _sta_leave_pending) return false;
   if (_active_rx_cb) {
     _sta_ba_pending.push_back({true, tid, ssn, window});
     return true;
@@ -736,30 +743,6 @@ void IwmDevice::sta_service() {
   if (!_sta_active) {
     _sta_ba_pending.clear();
     return;
-  }
-  /* TEMP diagnostic: synchronous LQ probe every 300 ms while pre-assoc to see
-   * whether/when the firmware stops answering commands. */
-  if (!_sta_assoc) {
-    static uint64_t s_probe_next = 0;
-    static uint64_t s_join_ms = 0;
-    const uint64_t now = GetTickCount64();
-    if (s_probe_next == 0) { s_join_ms = now; s_probe_next = now + 300; }
-    if (now >= s_probe_next) {
-      s_probe_next = now + 300;
-      iwm_lq_cmd c{};
-      c.sta_id = IWM_STATION_ID;
-      const uint8_t ant = valid_tx_ant();
-      const uint8_t ss = (ant & 1u) ? 1u : 2u;
-      c.single_stream_ant_msk = ss;
-      c.dual_stream_ant_msk = ss;
-      c.agg_time_limit = htole16(4000);
-      c.agg_disable_start_th = 3;
-      c.agg_frame_cnt_limit = 1;
-      const uint32_t r = 0x0Du | (uint32_t(ss) << IWM_RATE_MCS_ANT_POS);
-      for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; i++) c.rs_table[i] = htole32(r);
-      const int perr = send_cmd(IWM_LQ_CMD, &c, sizeof(c), true, nullptr);
-      _log("station: probe t=" + std::to_string(now - s_join_ms) + "ms err=" + std::to_string(perr));
-    }
   }
   while (!_sta_ba_pending.empty()) {
     PendingStaBa b = _sta_ba_pending.front();
@@ -834,14 +817,15 @@ void IwmDevice::sta_teardown(bool full) {
 
 void IwmDevice::sta_leave() {
   if (_active_rx_cb) {
-    _sta_active = false;
+    /* Defer the teardown out of the RX callback, but keep _sta_active set:
+     * sta_teardown() uses it to decide whether the TX queues, aggregation
+     * queue and RX BA sessions have to be torn down. TX submission is stopped
+     * by _sta_leave_pending (see sta_tx_has_room / sta_add_rx_ba). */
     _sta_assoc = false;
     _sta_leave_pending = true;
     return;
   }
-  if (_sta_leave_pending) { _sta_leave_pending = false; }
-  _sta_active = false;
-  _sta_assoc = false;
+  _sta_leave_pending = false;
   sta_teardown(true);
 }
 

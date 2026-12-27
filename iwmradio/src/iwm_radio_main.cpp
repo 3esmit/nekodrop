@@ -439,9 +439,13 @@ int main(int argc, char **argv) {
   opt.verbose = false;
 
   IwmDevice dev([](const std::string &s) { log_line(s); }, opt);
+  std::unique_ptr<WifiStation> sta;
+  std::thread sta_tap_thread;
 
   auto shutdown = [&](bool failed) {
     g_stop.store(true);
+    if (sta_tap_thread.joinable()) sta_tap_thread.join();
+    if (sta) sta->stop();
     if (stdin_thread.joinable()) stdin_thread.join();
     dev.stop();
     if (hires) timeEndPeriod(1);
@@ -477,10 +481,8 @@ int main(int argc, char **argv) {
 
   auto stopping = []() -> bool { return g_stop.load(); };
   std::unique_ptr<StaDeviceOf<IwmDevice>> sta_dev;
-  std::unique_ptr<WifiStation> sta;
   std::mutex sta_tap_mu;
   std::deque<std::pair<std::vector<uint8_t>, uint64_t>> sta_tap_q;
-  std::thread sta_tap_thread;
   WifiStation::State published_sta_state = WifiStation::State::Idle;
   if (!sta_config_path.empty()) {
     StaConfig sc;
@@ -516,11 +518,21 @@ int main(int argc, char **argv) {
           while (!stopping()) {
             if (!sta->tap().read(eth, 200)) { Sleep(20); continue; }
             if (eth.empty()) continue;
-            std::lock_guard lk(sta_tap_mu);
-            if (sta_tap_q.size() < 4096) {
-              sta_tap_q.emplace_back(eth, now_us());
+            bool queued = false;
+            {
+              std::lock_guard lk(sta_tap_mu);
+              if (sta_tap_q.size() < 4096) {
+                sta_tap_q.emplace_back(eth, now_us());
+                queued = true;
+              }
+            }
+            if (queued) {
               eth.clear();
               eth.reserve(2048);
+            } else {
+              /* Queue full: drop this frame and yield instead of spinning
+               * while the consumer drains the backlog. */
+              Sleep(10);
             }
           }
         });
@@ -1038,6 +1050,8 @@ int main(int argc, char **argv) {
           }
           tx_boot_base = dev.tx_acked_count() + dev.tx_failed_count();
           tx_hold_until_us = now_us() + 150000;
+          scan_started = false;
+          scan_started_ms = 0;
           if (sta) sta->rejoin("firmware recovery");
           continue;
         }

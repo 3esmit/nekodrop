@@ -378,6 +378,7 @@ void IwmDevice::stop_device() {
   reset_tx_ring(_auxq);
   reset_tx_ring(_monq);
   reset_tx_ring(_aggq);
+  reset_tx_ring(_sta_aggq);
   for (auto &r : _sta_q) reset_tx_ring(r);
 
   disable_interrupts();
@@ -551,6 +552,7 @@ bool IwmDevice::alloc_rings(std::string &error) {
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: auxq desc */
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: monq desc */
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: aggq desc */
+  need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: sta aggq desc */
   for (unsigned i = 0; i < IWM_AC_NUM; i++)
     need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));        /* 8 pages: sta mgmt q desc */
 
@@ -674,7 +676,10 @@ bool IwmDevice::load_chunk(uint32_t dst_addr, const uint8_t *data, uint32_t len)
   if (extended) set_bits_prph(IWM_LMPM_CHICK, IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE);
 
   _fw_chunk_done = false;
-  if (!nic_lock()) return false;
+  if (!nic_lock()) {
+    if (extended) clear_bits_prph(IWM_LMPM_CHICK, IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE);
+    return false;
+  }
 
   wr(IWM_FH_TCSR_CHNL_TX_CONFIG_REG(IWM_FH_SRVC_CHNL), IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE);
   wr(IWM_FH_SRVC_CHNL_SRAM_ADDR_REG(IWM_FH_SRVC_CHNL), dst_addr);
@@ -1183,11 +1188,17 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
         store_phy_db(reinterpret_cast<const iwm_calib_res_notif_phy_db *>(pay), pay_len);
       }
     } else if (code == IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_COMPLETE_UMAC) ||
-               code == IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_ITERATION_COMPLETE_UMAC) ||
-               code == IWM_SCAN_COMPLETE_UMAC || code == IWM_SCAN_ITERATION_COMPLETE_UMAC) {
-      if (_scan_running) {
-        _scan_running = false;
-        _scan_done = true;
+               code == IWM_SCAN_COMPLETE_UMAC) {
+      /* Only the full UMAC scan-complete notification ends a scan; the
+       * per-iteration complete must not. Verify the uid so a stale notification
+       * from an earlier scan cannot terminate a newer one. */
+      if (_scan_running && pay_len >= sizeof(iwm_umac_scan_complete)) {
+        uint32_t uid = 0;
+        std::memcpy(&uid, pay, 4);
+        if (le32toh(uid) == _scan_uid) {
+          _scan_running = false;
+          _scan_done = true;
+        }
       }
     } else if (code == IWM_INIT_COMPLETE_NOTIF) {
       _init_complete = true;
@@ -1235,12 +1246,21 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
         if (flow == _aggqid && _agg_queue_enabled) {
           const uint16_t next_tail = static_cast<uint16_t>(le16toh(ba->scd_ssn) & (IWM_TX_RING_COUNT - 1u));
           const uint16_t advance = static_cast<uint16_t>((next_tail - _aggq.tail) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t reclaim = (advance <= _aggq.queued) ? advance : 0u;
+          const uint16_t reclaim = advance <= _aggq.queued ? advance : _aggq.queued;
           for (uint16_t k = 0; k < reclaim; k++) {
             const uint16_t slot_idx = _aggq.tail;
             reset_sched(_aggqid, slot_idx, _agg_sta_id);
             _aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
-            if (_aggq.queued > 0) _aggq.queued--;
+            _aggq.queued--;
+          }
+          if (advance > reclaim) {
+            /* Firmware's SSN moved past everything we thought was queued (e.g.
+             * after a wrap at a full ring). Reclaim all tracked entries and
+             * resync the ring pointers to the firmware's SSN instead of
+             * skipping reclamation forever. */
+            _aggq.tail = next_tail;
+            _aggq.cur = next_tail;
+            _aggq.queued = 0;
           }
           _agg_stats.notifs++;
           _agg_stats.txed += ba->txed;
@@ -1248,12 +1268,17 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
         } else if (flow == _sta_aggqid && _sta_agg_queue_enabled) {
           const uint16_t next_tail = static_cast<uint16_t>(le16toh(ba->scd_ssn) & (IWM_TX_RING_COUNT - 1u));
           const uint16_t advance = static_cast<uint16_t>((next_tail - _sta_aggq.tail) & (IWM_TX_RING_COUNT - 1u));
-          const uint16_t reclaim = (advance <= _sta_aggq.queued) ? advance : 0u;
+          const uint16_t reclaim = advance <= _sta_aggq.queued ? advance : _sta_aggq.queued;
           for (uint16_t k = 0; k < reclaim; k++) {
             const uint16_t slot_idx = _sta_aggq.tail;
             reset_sched(_sta_aggqid, slot_idx, IWM_STATION_ID);
             _sta_aggq.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
-            if (_sta_aggq.queued > 0) _sta_aggq.queued--;
+            _sta_aggq.queued--;
+          }
+          if (advance > reclaim) {
+            _sta_aggq.tail = next_tail;
+            _sta_aggq.cur = next_tail;
+            _sta_aggq.queued = 0;
           }
           _sta_agg_notifs++;
           _sta_agg_txed += ba->txed;
@@ -1604,23 +1629,6 @@ bool IwmDevice::read_nvm() {
   }
 
   /* Extract MAC from MAC_OVERRIDE or HW_8000 (Intel 8000/9000 layout) */
-  auto try_mac_from = [&](const std::vector<uint8_t> &sec, size_t off0, size_t off1) -> bool {
-    if (sec.size() < off1 + 2) return false;
-    uint32_t lo = 0, hi = 0;
-    std::memcpy(&lo, sec.data() + off0, 4);
-    std::memcpy(&hi, sec.data() + off1, 4);
-    uint8_t cand[6] = {
-        uint8_t((lo >> 0) & 0xFF), uint8_t((lo >> 8) & 0xFF),
-        uint8_t((lo >> 16) & 0xFF), uint8_t((lo >> 24) & 0xFF),
-        uint8_t((hi >> 0) & 0xFF), uint8_t((hi >> 8) & 0xFF),
-    };
-    const bool all0 = std::all_of(cand, cand + 6, [](uint8_t b) { return b == 0; });
-    const bool allf = std::all_of(cand, cand + 6, [](uint8_t b) { return b == 0xFF; });
-    if (all0 || allf) return false;
-    std::memcpy(_hw_mac.data(), cand, 6);
-    return true;
-  };
-
   bool got_mac = false;
   if (has_ov && mac_ov.size() >= 8) {
     /* MAO section at word offset 1 (byte offset 2), no byte swapping (mac80211.cpp:697) */
@@ -2782,9 +2790,9 @@ bool IwmDevice::set_promiscuous(bool on) {
    * listener RX (status 0x071b) and sends no hardware ACK, so the AP retries
    * and its rate control collapses the link to 6 Mb/s legacy (ForbiddenItlwm
    * iface108; WiFi+AirDrop concurrent mode 2026-12-27: 0.5 vs 2.5+ MB/s). */
-  if (on && (_sta_active || _sta_mac_added)) {
+  if (on && (_sta_active || _sta_mac_added || _sta_leave_pending)) {
     _log("Block Ack: promiscuous on refused while the station is active");
-    return true;
+    return false;
   }
   const bool prev = _promisc;
   _promisc = on;
@@ -3099,7 +3107,11 @@ bool IwmDevice::set_channel(uint8_t channel, unsigned width_mhz) {
     return false;
   }
   clear_all_rx_ba(true);
-  if (!_promisc) set_promiscuous(true);
+  /* Keep IN_PROMISC off while the station is bound: turning it back on here
+   * would bring back the 6 Mb/s legacy collapse. Only the listener mode
+   * (no station) restores promiscuous on a channel move. */
+  if (!_promisc && !_sta_active && !_sta_mac_added && !_sta_leave_pending)
+    set_promiscuous(true);
   const uint8_t old_ch = _channel;
   const unsigned old_w = _width_mhz;
   _channel = channel;
@@ -3289,6 +3301,12 @@ bool IwmDevice::recover(std::string &error) {
   _sta_ba_tids = 0;
   _sta_ba_pending.clear();
   std::memset(_sta_baid, 0xff, sizeof(_sta_baid));
+  _scan_running = false;
+  _scan_done = false;
+  _sta_agg_active = false;
+  _sta_agg_queue_enabled = false;
+  _sta_agg_seq = 0;
+  reset_tx_ring(_sta_aggq);
   for (auto &r : _sta_q) reset_tx_ring(r);
   clear_all_rx_ba(false);
   _tx_trace = {};

@@ -690,10 +690,11 @@ fn is_wired_uplink(a: &Adapter) -> bool {
         && matches!(a.kind, 6 | 62 | 69 | 117)
         && !station_tap_is_known_name(&a.name)
         && !a.gateways.is_empty()
-        // Hyper-V's Default Switch / virtual switches expose an "Ethernet" adapter with a
-        // gateway but are not the wired uplink that should suppress automatic Wi-Fi.
-        && !desc.contains("hyper-v virtual")
-        && !name.starts_with("vethernet")
+        // Hyper-V's Default Switch exposes an "Ethernet" adapter with a gateway but is
+        // not the wired uplink that should suppress automatic Wi-Fi. Do not ignore every
+        // "vEthernet (name)" adapter: an external virtual switch can be the host's real
+        // wired uplink and should still count as wired.
+        && !(desc.contains("hyper-v virtual") && name.contains("default switch"))
         && ![
             "tap-windows",
             "wintun",
@@ -749,6 +750,13 @@ fn wired_uplink_ignores_radmin_vpn() {
         ..ethernet.clone()
     };
     assert!(!is_wired_uplink(&hyperv_switch));
+    // An external vSwitch adapter can be the host's actual wired uplink.
+    let hyperv_external = Adapter {
+        name: "vEthernet (Corp Switch)".into(),
+        desc: "Hyper-V Virtual Ethernet Adapter".into(),
+        ..ethernet.clone()
+    };
+    assert!(is_wired_uplink(&hyperv_external));
     assert!(!is_wired_uplink(&Adapter {
         gateways: vec![],
         ..ethernet.clone()

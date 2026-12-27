@@ -738,7 +738,9 @@ void WifiStation::handle_mgmt(const RxFrame &in) {
   const uint8_t sub = f.data[0] & 0xf0;
   if (sub == 0x80 || sub == 0x50) { /* beacon, probe response */
     learn_beacon(f.data, f.len);
-    _beacon_tsf = in.tsf;
+    /* Only a beacon carries the AP's current TSF; a probe response may be
+     * stale and must not move the timing reference. */
+    if (sub == 0x80) _beacon_tsf = in.tsf;
     return;
   }
   if (std::memcmp(f.data + 4, _addr.data(), 6) != 0) return;
@@ -1124,12 +1126,14 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
         for (size_t i = 0; i < n; i++) { out[i * 2] = d[p[i] >> 4]; out[i * 2 + 1] = d[p[i] & 15]; }
         out[n * 2] = 0;
       };
-      char h1[80], h2[80], h3[80];
-      hexs(body, 24, h1);
-      hexs(body + bo + 236, 16, h2);
-      hexs(body + bo + 268, 16, h3);
+      char h1[80] = "<short>", h2[80] = "<short>", h3[80] = "<short>";
+      if (len >= 24) hexs(body, 24, h1);
+      if (len >= bo + 284) {
+        hexs(body + bo + 236, 16, h2);
+        hexs(body + bo + 268, 16, h3);
+      }
       char hb[320];
-      const unsigned f10 = be16(body + 6);
+      const unsigned f10 = len >= 8 ? be16(body + 6) : 0;
       std::snprintf(hb, sizeof(hb), "station: dhcp raw ip[0..24]=%s flags=0x%04x bootp236=%s opt=%s", h1, f10, h2, h3);
       _log(hb);
     }
