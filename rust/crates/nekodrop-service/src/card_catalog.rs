@@ -1403,7 +1403,7 @@ mod tests {
         // concurrent Wi-Fi is only verified on the 9560, so the 9260 stays on-demand.
         let p = match_active(r"PCI\VEN_8086&DEV_2526&SUBSYS_40108086&REV_29\4&1").expect("8086:2526 must be active");
         assert_eq!(p.family_name, "Wireless-AC 9260 (9000, experimental)");
-        assert_eq!((p.chip, p.capabilities), (ChipKind::Iwm, AdapterCapabilities::IWM_9260));
+        assert_eq!((p.chip, p.capabilities.clone()), (ChipKind::Iwm, AdapterCapabilities::IWM_9260));
         assert!(!p.capabilities.supports_concurrent_wifi);
         assert_eq!(effective_mode(NetMode::Concurrent, &p.capabilities), NetMode::OnDemand);
         assert!(match_active(r"PCI\VEN_8086&DEV_25260").is_none());
