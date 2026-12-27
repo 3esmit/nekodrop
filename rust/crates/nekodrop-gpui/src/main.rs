@@ -368,7 +368,7 @@ impl Ui {
             ui.quick_popup = has("--menu").then(Instant::now);
             ui.state.address = ("192.168.0.5".into(), "192.168.0.1".into());
             ui.folder = r"E:\nekodrop".into();
-            ui.name = "DESKTOP-Q2D2CN4".into();
+            ui.name = "LAPTOP-NEKODROP".into();
             for (peer, name, detail, sent, failed, link) in [
                 (
                     "iPhone",
