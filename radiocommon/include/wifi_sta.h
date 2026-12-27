@@ -69,6 +69,7 @@ struct WifiBeacon {
   std::vector<uint8_t> _ap_rsn_raw;
   uint16_t _ap_capab = 0, _beacon_int = 100;
   uint8_t _dtim = 1;
+  uint8_t _dtim_count = 0; /* TIM element's DTIM count of the last beacon */
   unsigned _ap_width = 20;
   uint16_t _ap_ht_cap = 0, _ap_vht_mcs = 0xffff;
   uint8_t _ap_ampdu = 0;
@@ -143,6 +144,12 @@ public:
      * 11-13, VHT/HT MCS in the low bits. */
     uint32_t last_rate = 0;
     uint8_t last_rate_width = 0, last_rate_mcs = 0;
+    /* Unicast-only link view (multicast/broadcast at the basic rate would
+     * otherwise dominate the last-rate snapshot): last unicast rate flags,
+     * last unicast RSSI, and how many unicast frames came at legacy/HT/VHT. */
+    uint32_t last_unicast_rate = 0;
+    int8_t last_dbm = -127;
+    uint64_t uni_legacy = 0, uni_ht = 0, uni_vht = 0;
   };
   const RxStats &rx_stats() const { return _rx; }
   /* Off the AP's channel while AWDL carries a transfer (sta_yield.h): a null
@@ -215,6 +222,10 @@ private:
    * while connected; a directed probe at 20 s of silence, a rejoin at 60 s. */
   uint64_t _ap_heard_us = 0, _silence_probe_us = 0;
   bool _ap_heard_running = false;
+  /* TAP media watchdog: tap_failed count at the last re-assert attempt. */
+  unsigned _tap_reassert_failed = 0;
+  uint64_t _tap_reassert_wfail = 0;
+  uint64_t _tap_reassert_at = 0;
   unsigned _action_logged = 0; /* the AP's action frames, logged for the first few */
 
   /* Key management: AKM suite type in 00-0F-AC (0 = none, an open network). */
@@ -223,6 +234,7 @@ private:
   bool _pmf = false; /* management frame protection negotiated */
 
   bool _beacon_seen = false;
+  uint64_t _beacon_tsf = 0; /* TSF on air of the last beacon heard */
   std::string _unsupported;
 
   /* SAE (WPA3-Personal) */
@@ -287,6 +299,7 @@ private:
   bool transmit_qos_agg(const uint8_t *da, uint16_t ethertype, const uint8_t *payload, size_t len, bool protect, bool kick);
   uint16_t _mgmt_seq = 0, _qos_seq = 0;
   uint64_t _rx_packets = 0, _tx_packets = 0, _tx_unicast = 0, _rx_bytes = 0, _tx_bytes = 0;
+  unsigned _dhcp_rx_log = 0, _dhcp_tx_log = 0, _rx_log = 0;
   uint64_t _rx_unicast_bytes = 0, _tx_unicast_bytes = 0;
   uint64_t _tx_offered = 0;
   RxStats _rx;

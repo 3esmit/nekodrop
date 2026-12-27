@@ -632,6 +632,10 @@ pub fn build_radio_launch_with_width(start: &RadioStart, width: i32) -> RadioLau
                 args.push("--country".to_string());
                 args.push(c.to_string());
             }
+            if let Some(sta) = &adapted.sta_conf {
+                args.push("--sta-config".to_string());
+                args.push(sta.clone());
+            }
         }
         ChipKind::Mt7902 | ChipKind::Mt7925 | ChipKind::Mt7927 | ChipKind::Mt792x => {
             if chip == ChipKind::Mt7925 {
