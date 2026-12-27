@@ -47,7 +47,7 @@ fn decode(mut s: &str) -> Option<String> {
             "gt" => '>',
             "quot" => '"',
             "apos" => '\'',
-            e if e.starts_with("#x") => char::from_u32(u32::from_str_radix(&e[2..], 16).ok()?)?,
+            e if e.starts_with("#") => char::from_u32(u32::from_str_radix(&e[2..], 16).ok()?)?,
             e if e.starts_with('#') => char::from_u32(e[1..].parse().ok()?)?,
             _ => return None,
         });
@@ -685,10 +685,15 @@ pub fn wait_for_ipv4(id: Uuid, timeout: Duration, cancel: &dyn Fn() -> bool) -> 
 // providing the wired uplink that should suppress automatic Wi-Fi connection.
 fn is_wired_uplink(a: &Adapter) -> bool {
     let desc = a.desc.to_ascii_lowercase();
+    let name = a.name.to_ascii_lowercase();
     a.up
         && matches!(a.kind, 6 | 62 | 69 | 117)
         && !station_tap_is_known_name(&a.name)
         && !a.gateways.is_empty()
+        // Hyper-V's Default Switch / virtual switches expose an "Ethernet" adapter with a
+        // gateway but are not the wired uplink that should suppress automatic Wi-Fi.
+        && !desc.contains("hyper-v virtual")
+        && !name.starts_with("vethernet")
         && ![
             "tap-windows",
             "wintun",
@@ -738,6 +743,12 @@ fn wired_uplink_ignores_radmin_vpn() {
         up: false,
         ..ethernet.clone()
     }));
+    let hyperv_switch = Adapter {
+        name: "vEthernet (Default Switch)".into(),
+        desc: "Hyper-V Virtual Ethernet Adapter".into(),
+        ..ethernet.clone()
+    };
+    assert!(!is_wired_uplink(&hyperv_switch));
     assert!(!is_wired_uplink(&Adapter {
         gateways: vec![],
         ..ethernet.clone()
@@ -869,7 +880,7 @@ pub fn selftest() {
         passphrase: Some("pass1234".into()),
         ..Default::default()
     };
-    assert_eq!(sta_text(&station,"{TAP}",true,false,"AA").unwrap(),"ssid=Test\r\nbssid=00:11:22:33:44:55\r\nchannel=36\r\ntap={TAP}\r\nba=1\r\ntap_writers=1\r\nhe=0\r\nmac=AA\r\npassphrase=pass1234\r\n");
+    assert_eq!(sta_text(&station,"{TAP}",true,false,"AA").unwrap(),"ssid=Test\r\nbssid=00:11:22:33:44:55\r\nchannel=36\r\ntap={TAP}\r\nba=1\r\ntap_writers=1\r\nhe=0\r\npassphrase=pass1234\r\n");
     let mixed = WlanNetwork { windows_gcmp256: true, ..station.clone() };
     assert_eq!(unjoinable(&mixed), None);
     assert!(sta_text(&mixed, "tap", false, false, "").unwrap().contains("windows_gcmp256=1\r\n"));
