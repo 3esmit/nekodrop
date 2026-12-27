@@ -399,7 +399,7 @@ int main(int argc, char **argv) {
     } else if (a == "--he80" || a == "--json-events" || a == "--aggregate" ||
                a == "--fast-unlock" || a == "--coex-plan") {
       /* Accepted and ignored cleanly */
-    } else if ((a == "--tx-window" || a == "--family") && i + 1 < argc) {
+    } else if ((a == "--tx-window" || a == "--sta-config" || a == "--family") && i + 1 < argc) {
       i++; /* Accepted and ignored cleanly */
     }
   }
