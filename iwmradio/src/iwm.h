@@ -131,6 +131,8 @@ public:
   bool recover(std::string &error);
 
   bool healthy() const { return !_fw_error && !_proxy.failed(); }
+  /* Read CSR_INT once: FH_TX chunk flag or a fatal error (periodic health check). */
+  int poll_intr_now();
   const std::array<uint8_t, 6> &hw_mac() const { return _hw_mac; }
   uint32_t hw_rev() const { return _hw_rev; }
   uint32_t hw_rf_id() const { return _hw_rf_id; }
@@ -147,21 +149,31 @@ public:
   bool sta_he_capable() const { return false; }
   void note_sta_rx_decrypted() { _sta_rx_decrypted++; }
   void note_sta_rx_dec_error() { _sta_rx_dec_errors++; }
-  int sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt);
+  int sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, bool kick = true);
+  void sta_kick_tx();
   bool sta_tx_has_room() const;
   bool sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window);
   bool sta_remove_rx_ba(unsigned tid);
-  bool sta_tx_agg_capable() const { return false; }
+  /* Station TX A-MPDU on TID 0 (DQA queue 11): the host asks the AP for a TX
+   * Block Ack (wifi_sta.cpp tick), then frames of the station go out as QoS
+   * data through an aggregating SCD queue, so the firmware packs Windows' TCP
+   * ACK stream into A-MPDUs instead of one TXOP per ACK. */
+  bool sta_tx_agg_capable() const { return true; }
   bool sta_fw_ba() const { return false; }
-  bool sta_tx_agg_setup() { return false; }
-  bool sta_tx_agg_enable(bool) { return false; }
-  bool sta_tx_agg_flush() { return false; }
-  bool sta_tx_agg_ready() const { return false; }
-  uint16_t sta_tx_agg_seq() const { return 0; }
-  unsigned sta_tx_agg_queued() const { return 0; }
-  unsigned sta_tx_agg_cap() const { return 0; }
-  int sta_transmit_agg(const uint8_t *, size_t, bool, bool = true) { return -1; }
-  void sta_kick_tx_agg() {}
+  bool sta_tx_agg_setup();
+  bool sta_tx_agg_enable(bool on);
+  bool sta_tx_agg_flush();
+  bool sta_tx_agg_ready() const { return _sta_agg_queue_enabled && _sta_agg_active && !_fw_error; }
+  uint16_t sta_tx_agg_seq() const { return _sta_agg_seq; }
+  unsigned sta_tx_agg_queued() const { return _sta_aggq.queued; }
+  unsigned sta_tx_agg_cap() const { return 64; }
+  int sta_transmit_agg(const uint8_t *frame, size_t len, bool encrypt, bool kick = true);
+  void sta_kick_tx_agg();
+  uint64_t sta_agg_submitted() const { return _sta_agg_submitted; }
+  uint64_t sta_agg_txresp() const { return _sta_agg_txresp; }
+  uint64_t sta_agg_notifs() const { return _sta_agg_notifs; }
+  uint64_t sta_agg_txed() const { return _sta_agg_txed; }
+  uint64_t sta_agg_acked() const { return _sta_agg_acked; }
   bool sta_pause(bool) { return false; }
   void sta_leave();
   void sta_service();
@@ -176,6 +188,13 @@ public:
   uint64_t sta_rx_dec_errors() const { return _sta_rx_dec_errors; }
   uint64_t sta_key_errors() const { return _sta_key_errors; }
   uint16_t sta_last_tx_status() const { return _sta_last_tx_status; }
+  uint64_t rb_processed() const { return _rb_n; }
+  void io_stats(uint64_t &rd_n, uint64_t &rd_us, uint64_t &wr_n, uint64_t &wr_us) const {
+    rd_n = _io_rd_n;
+    rd_us = _io_rd_us;
+    wr_n = _io_wr_n;
+    wr_us = _io_wr_us;
+  }
 
 private:
   struct TxRing {
@@ -295,7 +314,7 @@ private:
   bool sta_do_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window);
   bool sta_do_remove_rx_ba(unsigned tid);
   uint32_t sta_tx_rate(const TxRate &rate) const;
-  bool sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, uint8_t ac);
+  bool sta_tx_frame(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt, uint8_t ac, bool kick);
   void sta_teardown(bool full);
 
   /* Peer RX & TX Block Ack helpers (stations 3..8, bound to listener MAC 0) */
@@ -335,10 +354,12 @@ private:
   uint8_t _auxqid = IWM_DQA_AUX_QUEUE;
   uint8_t _monqid = IWM_DQA_INJECT_MONITOR_QUEUE;
   uint8_t _aggqid = IWM_FIRST_AGG_TX_QUEUE;
+  uint8_t _sta_aggqid = static_cast<uint8_t>(IWM_FIRST_AGG_TX_QUEUE + 1);
   TxRing _cmdq;
   TxRing _auxq;
   TxRing _monq;
   TxRing _aggq;
+  TxRing _sta_aggq; /* station TX A-MPDU queue (qid 11, TID 0) */
   std::array<TxRing, IWM_AC_NUM> _sta_q{};
 
   DmaBuf _kw_dma;
@@ -366,6 +387,7 @@ private:
 
   /* Synchronization flags for polling state machine */
   bool _fw_chunk_done = false;
+  bool _intr_poll = false;
   bool _alive_seen = false;
   bool _alive_ok = false;
   bool _init_complete = false;
@@ -490,4 +512,16 @@ private:
   uint64_t _sta_rx_dec_errors = 0;
   uint64_t _sta_key_errors = 0;
   uint16_t _sta_last_tx_status = 0;
+  uint8_t _sta_tx_kick_mask = 0;
+  /* Station TX aggregation state (DQA queue 11, TID 0) */
+  bool _sta_agg_queue_enabled = false;
+  bool _sta_agg_active = false;
+  uint16_t _sta_agg_seq = 0;
+  uint64_t _sta_agg_submitted = 0;
+  uint64_t _sta_agg_txresp = 0;
+  uint64_t _sta_agg_notifs = 0;
+  uint64_t _sta_agg_txed = 0;
+  uint64_t _sta_agg_acked = 0;
+  uint64_t _io_rd_n = 0, _io_rd_us = 0, _io_wr_n = 0, _io_wr_us = 0;
+  uint64_t _rb_n = 0;
 };
