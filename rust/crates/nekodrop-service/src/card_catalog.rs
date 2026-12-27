@@ -150,7 +150,9 @@ impl AdapterCapabilities {
     /// Intel 9000-series (Wireless-AC 9560, 8086:A370): monitor and inject only (on-demand),
     /// 8 KiB BAR0, no Wi-Fi 6 / HE80.
     pub const IWM: Self = Self {
-        supports_concurrent_wifi: false,
+        // Local build: iwmradio now runs a shared-PHY station (drop-in / --sta-config),
+        // verified same-channel STA + AWDL on AC 9560 (2026-12-27).
+        supports_concurrent_wifi: true,
         supports_fast_send: false,
         supports_aggregate: false,
         min_bar_bytes: 0x2000,
@@ -1772,6 +1774,7 @@ mod tests {
         assert_eq!(m8821.proxy_service, "WinUSB");
         assert_eq!(m8821.capabilities, AdapterCapabilities::RTL8821_USB);
         assert_eq!(m8821.radio_family, None);
+        assert!(manual_profile(r"USB\VID_2357&PID_0150", "rtl8832cu").is_some());
         assert!(manual_profile(r"USB\VID_2357&PID_0150", "rtl8821cu").is_none());
         assert!(manual_profile(r"PCI\VEN_0BDA&DEV_C820", "rtl8821cu").is_none());
         let m8811 = manual_profile(r"USB\VID_0BDA&PID_C811", "rtl8811cu").unwrap();
