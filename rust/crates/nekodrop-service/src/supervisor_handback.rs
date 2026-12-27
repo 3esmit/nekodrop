@@ -120,15 +120,7 @@ impl Supervisor {
                 self.log("claimed Wi-Fi adapter is no longer present; skipping hand-back without touching other adapters");
             } else {
             if ours && !c.profile.proxy_inf_name.is_empty() {
-                if cfg.card_off_bus {
-                    if self.hw.still_off_bus(&c) {
-                        return Err(OFF_BUS_DETAIL.into());
-                    }
-                    let mut s = self.lock();
-                    s.config.card_off_bus = false;
-                    s.rt.hold = false;
-                    self.save(&s)
-                }
+                self.check_card_off_bus(&c, epoch)?;
                 if self.hw.bind_pending(&c) {
                     let mut s = self.lock();
                     if s.rt.epoch == epoch {

@@ -85,6 +85,7 @@ impl Supervisor {
                 self.hw.find(None).ok_or("no supported Wi-Fi card")?
             }
         };
+        self.check_card_off_bus(&c, epoch)?;
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {

@@ -28,6 +28,8 @@ struct Sim {
     stop_output: Option<Output>,
     on_stop: Option<Box<dyn FnOnce() + Send>>,
     saved_off_bus: bool,
+    bus_recovered: bool,
+    on_bus_probe: Option<Box<dyn FnOnce() + Send>>,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -91,7 +93,14 @@ impl HardwareBackend for MockHardwareBackend {
     }
     fn still_off_bus(&self, _: &CardInfo) -> bool {
         self.record("probe-off-bus");
-        true
+        let (recovered, on_probe) = {
+            let mut m = self.state();
+            (m.bus_recovered, m.on_bus_probe.take())
+        };
+        if let Some(on_probe) = on_probe {
+            on_probe();
+        }
+        !recovered
     }
     fn initialize(&self) -> Result<()> {
         self.record("initialize");
@@ -1515,6 +1524,67 @@ fn off_bus_shutdown_fault_survives_a_superseding_request() {
     assert!(s.hand_back(epoch, t + sec(12)).is_err());
     let m = h.state();
     assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
+}
+
+#[test]
+fn off_bus_shutdown_fault_blocks_a_queued_launch() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.on_stop = Some(Box::new(move || inner.lock().unwrap().start(true)));
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.lock().config.card_off_bus);
+    assert!(matches!(s.lock().rt.pending, Some(Work::Launch(_))));
+    h.state().ops.clear();
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus);
+    assert_eq!(s.snapshot()["radio"], "error");
+    h.ordered(&["probe-off-bus"]);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")), "queued launch touched an offline card: {:?}", m.ops);
+}
+
+#[test]
+fn recovered_bus_is_probed_before_a_new_service_takes_the_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    h.state().bus_recovered = true;
+    boot(&s, &h, t);
+    h.ordered(&["probe-off-bus", "save", "proxy", "radio"]);
+    assert!(!s.lock().config.card_off_bus);
+    assert!(!h.state().saved_off_bus);
+    assert_eq!(s.snapshot()["radio"], "on");
+}
+
+#[test]
+fn a_superseded_bus_probe_does_not_clear_the_fault_or_take_the_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        m.bus_recovered = true;
+        m.on_bus_probe = Some(Box::new(move || { inner.lock().unwrap().rt.epoch += 1; }));
+    }
+    s.boot();
+    s.tick(t);
+    h.ordered(&["probe-off-bus"]);
+    assert!(s.lock().config.card_off_bus);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")));
 }
 /// AX201 SoF/HR2: 7A70 starts at 80 MHz and persists 20 MHz only if 5 GHz TX
 /// actually stalls (#478), while 7AF0 still starts at 20 MHz and explicit false stays 80 MHz.

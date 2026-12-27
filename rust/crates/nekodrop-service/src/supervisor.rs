@@ -819,6 +819,33 @@ impl Supervisor {
         (clean && !off_bus, off_bus)
     }
 
+    // A previous stop (including a superseded one) may have found a physical fault.
+    // Both ownership directions must verify recovery before changing driver bindings.
+    fn check_card_off_bus(&self, c: &CardInfo, epoch: u64) -> Result<()> {
+        {
+            let s = self.lock();
+            if s.rt.epoch != epoch {
+                return Err("Wi-Fi operation was superseded".into());
+            }
+            if !s.config.card_off_bus {
+                return Ok(());
+            }
+        }
+        let off_bus = self.hw.still_off_bus(c);
+        let mut s = self.lock();
+        if s.rt.epoch != epoch {
+            return Err("Wi-Fi operation was superseded".into());
+        }
+        if off_bus {
+            s.rt.hold = true;
+            return Err(OFF_BUS_DETAIL.into());
+        }
+        s.config.card_off_bus = false;
+        s.rt.hold = false;
+        self.save(&s);
+        Ok(())
+    }
+
     fn wait_restore(&self) {
         let task = self
             .reconnect
