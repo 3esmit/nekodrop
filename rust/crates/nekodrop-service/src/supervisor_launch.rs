@@ -28,7 +28,7 @@ impl SupervisorInner {
 impl Supervisor {
     pub(super) fn launch(&self, epoch: u64, requested: i32, now: Instant) -> Result<()> {
         self.wait_restore();
-        let (old, traits) = {
+        let (old, traits, generation) = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
                 return Ok(());
@@ -41,6 +41,7 @@ impl Supervisor {
             }
             s.detail.clear();
             s.rt.ipv6_detail = false;
+            let generation = s.rt.generation;
             s.rt.generation += 1;
             s.rt.station = false;
             s.rt.retained = false;
@@ -57,10 +58,14 @@ impl Supervisor {
             s.rt.unicast = None;
             s.rt.unhandled_at = None;
             s.rt.unhandled_count = 0;
-            (s.rt.card.clone(), s.traits())
+            (s.rt.card.clone(), s.traits(), generation)
         };
         self.publish();
-        if !self.hw.stop(traits, false) && traits.finish_scan_before_stop {
+        let (clean, off_bus) = self.stop_radio(traits, generation, epoch);
+        if off_bus {
+            return Err(OFF_BUS_DETAIL.into());
+        }
+        if !clean && traits.finish_scan_before_stop {
             // hand_back stops again, finds no radio left, and must still know (#474).
             let mut s = self.lock();
             s.rt.unclean = true;
@@ -80,6 +85,11 @@ impl Supervisor {
                 self.hw.find(None).ok_or("no supported Wi-Fi card")?
             }
         };
+        // Without a probe (radio plugins) starting the radio is the only test there
+        // is, and its ready line clears the fault. Blocking it would be for good.
+        if c.profile.chip == crate::card_catalog::ChipKind::Mt792x || !card::bound_to_our_proxy(&c) {
+            self.check_card_off_bus(&c, epoch)?;
+        }
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {

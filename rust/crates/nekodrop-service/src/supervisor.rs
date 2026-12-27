@@ -27,6 +27,8 @@ pub enum RadioState {
     Error,
 }
 
+const OFF_BUS_DETAIL: &str = "The Wi-Fi card stopped responding (it is off the PCIe bus). Shut the PC down, unplug its power for a minute, then start it again.";
+
 impl RadioState {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -91,7 +93,8 @@ pub trait HardwareBackend: Send + Sync {
     fn initialize(&self) -> Result<()>;
     fn background(&self, job: Box<dyn FnOnce() + Send>) -> Option<std::thread::JoinHandle<()>>;
     fn bind_pending(&self, c: &CardInfo) -> bool;
-    fn still_off_bus(&self, c: &CardInfo) -> bool;
+    /// Probe a card currently bound to our proxy; errors do not prove an off-bus fault.
+    fn still_off_bus(&self, c: &CardInfo) -> Result<bool>;
     fn known(&self) -> KnownNetworks;
     fn persist(&self, c: &ServiceConfig);
     fn find(&self, instance: Option<&str>) -> Option<CardInfo>;
@@ -787,6 +790,82 @@ impl Supervisor {
         drop(s);
         self.publish()
     }
+    // stop() drains child readers before returning. Inspect the departing generation's
+    // final output here, before tick discards it as stale or a vendor bind can run.
+    fn stop_radio(&self, traits: ChipTraits, generation: u64, epoch: u64) -> (bool, bool) {
+        let clean = self.hw.stop(traits, false);
+        let mut off_bus = false;
+        for output in self.hw.output() {
+            if output.generation != generation {
+                continue;
+            }
+            if output.radio {
+                off_bus |= parse_radio_line(&output.line).iter().any(|event| {
+                    matches!(event, RadioControlEvent::Fault { kind, .. } if kind == "off_bus")
+                });
+            }
+            self.log(&format!(
+                "{}: {}", if output.radio { "radio" } else { "awdld" }, output.line,
+            ));
+        }
+        if off_bus {
+            let mut s = self.lock();
+            // The hardware fault survives cancellation; only this operation's hold is scoped.
+            s.config.card_off_bus = true;
+            if s.rt.epoch == epoch {
+                s.rt.hold = true;
+            }
+            self.save(&s);
+        }
+        (clean && !off_bus, off_bus)
+    }
+
+    // A previous stop (including a superseded one) may have found a physical fault.
+    // Both ownership directions must verify recovery before changing driver bindings.
+    fn check_card_off_bus(&self, c: &CardInfo, epoch: u64) -> Result<()> {
+        {
+            let s = self.lock();
+            if s.rt.epoch != epoch {
+                return Err("Wi-Fi operation was superseded".into());
+            }
+            if !s.config.card_off_bus {
+                return Ok(());
+            }
+        }
+        let current = self.hw.find(Some(&c.instance_id))
+            .filter(|d| d.instance_id.eq_ignore_ascii_case(&c.instance_id));
+        let status = match current {
+            Some(d) if card::vendor_driver_started(Some(&d), &c.instance_id, &d.inf_path)
+                && crate::card_catalog::is_vendor_provider_match(&d.profile, &d.provider) =>
+            {
+                // A healthy native driver proves recovery without opening regproxy.
+                Ok(false)
+            }
+            Some(d) if card::bound_to_our_proxy(&d) => self.hw.still_off_bus(&d),
+            // There is no safe proxy probe for a missing or unhealthy native device.
+            _ => Ok(true),
+        };
+        let mut s = self.lock();
+        if s.rt.epoch != epoch {
+            return Err("Wi-Fi operation was superseded".into());
+        }
+        match status {
+            Ok(false) => {}
+            Ok(true) => {
+                s.rt.hold = true;
+                return Err(OFF_BUS_DETAIL.into());
+            }
+            Err(error) => {
+                s.rt.hold = true;
+                return Err(format!("could not verify Wi-Fi recovery; takeover remains paused: {error}"));
+            }
+        }
+        s.config.card_off_bus = false;
+        s.rt.hold = false;
+        self.save(&s);
+        Ok(())
+    }
+
     fn wait_restore(&self) {
         let task = self
             .reconnect

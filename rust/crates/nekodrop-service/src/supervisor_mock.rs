@@ -26,6 +26,13 @@ struct Sim {
     restore_fail: bool,
     fail_proxy: bool,
     proxy_changes_owner_on_failure: bool,
+    stop_output: Option<Output>,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
+    saved_off_bus: bool,
+    bus_recovered: bool,
+    probe_failure: bool,
+    native_provider: Option<String>,
+    on_bus_probe: Option<Box<dyn FnOnce() + Send>>,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -87,9 +94,20 @@ impl HardwareBackend for MockHardwareBackend {
             .ipv6_repair
             .unwrap_or(crate::awdl_ipv6::Ipv6::Repaired)
     }
-    fn still_off_bus(&self, _: &CardInfo) -> bool {
+    fn still_off_bus(&self, _: &CardInfo) -> Result<bool> {
         self.record("probe-off-bus");
-        true
+        let (recovered, failed, on_probe) = {
+            let mut m = self.state();
+            (m.bus_recovered, m.probe_failure, m.on_bus_probe.take())
+        };
+        if let Some(on_probe) = on_probe {
+            on_probe();
+        }
+        if failed {
+            Err("radio recovery probe unavailable".into())
+        } else {
+            Ok(!recovered)
+        }
     }
     fn initialize(&self) -> Result<()> {
         self.record("initialize");
@@ -99,14 +117,15 @@ impl HardwareBackend for MockHardwareBackend {
         self.record("load");
         KnownNetworks::memory()
     }
-    fn persist(&self, _: &ServiceConfig) {
-        self.record("save")
+    fn persist(&self, cfg: &ServiceConfig) {
+        self.record("save");
+        self.state().saved_off_bus = cfg.card_off_bus;
     }
     fn find(&self, _: Option<&str>) -> Option<CardInfo> {
         self.record("find");
-        let (proxy, failed) = {
+        let (proxy, failed, provider) = {
             let m = self.state();
-            (m.proxy, !m.proxy && m.code10 > 0)
+            (m.proxy, !m.proxy && m.code10 > 0, m.native_provider.clone())
         };
         Some(CardInfo {
             instance_id: "PCI\\mock".into(),
@@ -118,7 +137,7 @@ impl HardwareBackend for MockHardwareBackend {
                 "vendor".into()
             },
             inf_path: if proxy { "proxy.inf" } else { "vendor.inf" }.into(),
-            provider: "vendor".into(),
+            provider: provider.unwrap_or_else(|| "vendor".into()),
             network_interface_id: Some(Uuid::nil()),
             problem: if failed { 10 } else { 0 },
             started: !failed,
@@ -295,12 +314,19 @@ impl HardwareBackend for MockHardwareBackend {
         Ok(())
     }
     fn stop(&self, _: ChipTraits, only: bool) -> bool {
+        let on_stop = self.state().on_stop.take();
+        if let Some(on_stop) = on_stop {
+            on_stop();
+        }
         let mut m = self.state();
         let mut clean = true;
         if only {
             m.ops.push("stop-awdl".into())
         } else if m.radio || m.awdl {
             m.ops.push("kill".into());
+            if let Some(output) = m.stop_output.take() {
+                m.lines.push(output);
+            }
             clean = !(m.radio && std::mem::take(&mut m.dirty));
             m.radio = false
         }
@@ -1413,6 +1439,243 @@ fn clean_handback_code10_restarts_device() {
     }
 }
 
+const SHUTDOWN_OFF_BUS: &str = "the card stopped answering on PCIe (every register reads 0xffffffff)";
+
+#[test]
+fn off_bus_reported_during_handback_never_binds_vendor() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus, "the final radio fault was lost");
+    assert_eq!(s.snapshot()["radio"], "error");
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy")), "unsafe hand-back: {:?}", m.ops);
+}
+
+#[test]
+fn off_bus_reported_during_restart_never_retakes_or_returns_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.ops.clear();
+    }
+    s.woke(t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus, "restart discarded the final radio fault");
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "radio" | "vendor" | "restart" | "proxy")), "unsafe restart: {:?}", m.ops);
+}
+
+#[test]
+fn stale_or_awdld_shutdown_output_does_not_mark_card_off_bus() {
+    for (stale, radio) in [(true, true), (false, false)] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        boot(&s, &h, t);
+        {
+            let mut m = h.state();
+            let generation = if stale { m.generation - 1 } else { m.generation };
+            m.stop_output = Some(Output { generation, radio, line: SHUTDOWN_OFF_BUS.into() });
+            m.ops.clear();
+        }
+        s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+        s.tick(t + sec(11));
+        s.tick(t + sec(12));
+        assert!(!s.lock().config.card_off_bus);
+        assert_eq!(s.snapshot()["radio"], "off");
+        assert!(h.state().ops.iter().any(|op| op == "vendor"));
+    }
+}
+
+#[test]
+fn off_bus_shutdown_fault_survives_a_superseding_request() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.dirty = true;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.on_stop = Some(Box::new(move || { inner.lock().unwrap().rt.epoch += 1; }));
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.lock().config.card_off_bus, "a superseded request lost the hardware fault");
+    assert!(h.state().saved_off_bus, "the fault was not persisted");
+    let epoch = s.lock().rt.epoch;
+    assert!(s.hand_back(epoch, t + sec(12)).is_err());
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
+}
+
+#[test]
+fn off_bus_shutdown_fault_blocks_a_queued_launch() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        let generation = m.generation;
+        m.stop_output = Some(Output { generation, radio: true, line: SHUTDOWN_OFF_BUS.into() });
+        m.on_stop = Some(Box::new(move || inner.lock().unwrap().start(true)));
+        m.ops.clear();
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.lock().config.card_off_bus);
+    assert!(matches!(s.lock().rt.pending, Some(Work::Launch(_))));
+    h.state().ops.clear();
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus);
+    assert_eq!(s.snapshot()["radio"], "error");
+    h.ordered(&["probe-off-bus"]);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")), "queued launch touched an offline card: {:?}", m.ops);
+}
+
+#[test]
+fn recovered_proxy_bus_is_probed_before_a_new_service_starts_radio() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    {
+        let mut m = h.state();
+        m.proxy = true;
+        m.bus_recovered = true;
+    }
+    boot(&s, &h, t);
+    h.ordered(&["probe-off-bus", "save", "radio"]);
+    assert!(!s.lock().config.card_off_bus);
+    assert!(!h.state().saved_off_bus);
+    assert_eq!(s.snapshot()["radio"], "on");
+}
+
+#[test]
+fn a_superseded_bus_probe_does_not_clear_the_fault_or_take_the_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    let inner = s.inner.clone();
+    {
+        let mut m = h.state();
+        m.proxy = true;
+        m.bus_recovered = true;
+        m.on_bus_probe = Some(Box::new(move || { inner.lock().unwrap().rt.epoch += 1; }));
+    }
+    s.boot();
+    s.tick(t);
+    h.ordered(&["probe-off-bus"]);
+    assert!(s.lock().config.card_off_bus);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")));
+}
+
+#[test]
+fn off_bus_recovery_accepts_a_healthy_vendor_without_regproxy() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    {
+        let mut m = h.state();
+        m.native_provider = Some("MediaTek Inc.".into());
+        // The proxy-dependent executable is unavailable while the vendor owns the card.
+        m.probe_failure = true;
+    }
+    boot(&s, &h, t);
+    assert!(!s.lock().config.card_off_bus);
+    assert_eq!(s.snapshot()["radio"], "on");
+    h.ordered(&["save", "proxy", "radio"]);
+    assert!(!h.state().ops.iter().any(|op| op == "probe-off-bus"));
+}
+
+#[test]
+fn off_bus_recovery_does_not_probe_an_unhealthy_vendor() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    {
+        let mut m = h.state();
+        m.native_provider = Some("MediaTek Inc.".into());
+        m.code10 = 3;
+    }
+    s.boot();
+    s.tick(t);
+    assert!(s.lock().config.card_off_bus);
+    assert!(s.lock().rt.hold);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "probe-off-bus" | "proxy" | "vendor" | "restart" | "radio")), "unhealthy native driver bypassed recovery: {:?}", m.ops);
+}
+
+/// A radio without a probe can only show that its card is back by starting.
+#[test]
+fn a_radio_without_a_probe_may_start_after_an_off_bus_fault() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Iwx,
+    );
+    {
+        let mut m = h.state();
+        m.proxy = true;
+        m.probe_failure = true;
+    }
+    boot(&s, &h, t);
+    assert_eq!(s.snapshot()["radio"], "on");
+    assert!(!s.lock().config.card_off_bus);
+    assert!(!h.state().ops.iter().any(|op| op == "probe-off-bus"));
+}
+
+#[test]
+fn off_bus_recovery_reports_an_unavailable_proxy_probe() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, card_off_bus: true, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    {
+        let mut m = h.state();
+        m.proxy = true;
+        m.probe_failure = true;
+    }
+    s.boot();
+    s.tick(t);
+    assert!(s.lock().config.card_off_bus);
+    assert!(s.lock().rt.hold);
+    assert!(s.snapshot()["detail"].as_str().unwrap().contains("could not verify Wi-Fi recovery"));
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "radio")));
+}
+
 /// A failed takeover may leave the original INF attached; reinstalling it adds another PnP start.
 #[test]
 fn failed_proxy_takeover_does_not_reinstall_an_already_bound_vendor_driver() {
@@ -1660,8 +1923,8 @@ impl HardwareBackend for MultiQcaHardwareBackend {
     fn repair_awdl_ipv6(&self) -> crate::awdl_ipv6::Ipv6 {
         crate::awdl_ipv6::Ipv6::Repaired
     }
-    fn still_off_bus(&self, _: &CardInfo) -> bool {
-        false
+    fn still_off_bus(&self, _: &CardInfo) -> Result<bool> {
+        Ok(false)
     }
     fn initialize(&self) -> Result<()> {
         Ok(())

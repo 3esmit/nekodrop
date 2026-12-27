@@ -129,7 +129,12 @@ pub fn reg(path: &str, key: &str) -> Option<String> {
         }
     }
 }
-pub fn run(mut cmd: std::process::Command, secs: u64) -> io::Result<String> {
+pub fn run(cmd: std::process::Command, secs: u64) -> io::Result<String> {
+    let (status, out) = output(cmd, secs)?;
+    if status.success() { Ok(out) } else { Err(io::Error::other(status.to_string())) }
+}
+/// The exit status and what was printed, for tools that explain a failure.
+pub fn output(mut cmd: std::process::Command, secs: u64) -> io::Result<(std::process::ExitStatus, String)> {
     use std::{io::Read, os::windows::process::CommandExt, process::Stdio, time::*};
     let mut child = cmd
         .creation_flags(0x08000000)
@@ -146,11 +151,7 @@ pub fn run(mut cmd: std::process::Command, secs: u64) -> io::Result<String> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                reader.join().unwrap()
-            } else {
-                Err(io::Error::other(status.to_string()))
-            };
+            return Ok((status, reader.join().unwrap()?));
         }
         if start.elapsed() >= Duration::from_secs(secs) {
             let _ = child.kill();
