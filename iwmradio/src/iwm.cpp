@@ -367,6 +367,7 @@ void IwmDevice::stop_device() {
   reset_tx_ring(_auxq);
   reset_tx_ring(_monq);
   reset_tx_ring(_aggq);
+  for (auto &r : _sta_q) reset_tx_ring(r);
 
   disable_interrupts();
   prepare_card_hw();
@@ -456,6 +457,11 @@ bool IwmDevice::nic_tx_init() {
     else if (q == _auxq.qid) pa = _auxq.desc.pa;
     else if (q == _monq.qid) pa = _monq.desc.pa;
     else if (q == _aggq.qid) pa = _aggq.desc.pa;
+    /* STA mgmt queues 5..8 (DQA): without their CBBC TFD base the 9560 FW
+     * cannot fetch the TFD for AUTH/ASSOC and stalls TX + command path. */
+    else if (q >= IWM_DQA_MIN_MGMT_QUEUE &&
+             q < IWM_DQA_MIN_MGMT_QUEUE + IWM_DQA_NUM_MGMT_QUEUES)
+      pa = _sta_q[q - IWM_DQA_MIN_MGMT_QUEUE].desc.pa;
     wr(IWM_FH_MEM_CBBC_QUEUE(q), static_cast<uint32_t>(pa >> 8));
   }
 
@@ -533,6 +539,8 @@ bool IwmDevice::alloc_rings(std::string &error) {
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: auxq desc */
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: monq desc */
   need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));          /* 8 pages: aggq desc */
+  for (unsigned i = 0; i < IWM_AC_NUM; i++)
+    need.push_back(pages_of(IWM_TX_RING_COUNT * sizeof(iwm_tfd)));        /* 8 pages: sta mgmt q desc */
 
   if (_fw.paging_mem_size > 0) {
     const uint32_t npages = _fw.paging_mem_size / IWM_FW_PAGING_SIZE;
@@ -593,6 +601,12 @@ bool IwmDevice::alloc_rings(std::string &error) {
       !alloc_tx_ring(_aggq, _aggqid, true)) {
     error = "failed to allocate TX rings";
     return false;
+  }
+  for (unsigned i = 0; i < IWM_AC_NUM; i++) {
+    if (!alloc_tx_ring(_sta_q[i], static_cast<uint8_t>(IWM_DQA_MIN_MGMT_QUEUE + i), true)) {
+      error = "failed to allocate STA mgmt TX rings";
+      return false;
+    }
   }
 
   if (_num_paging_blk > 0) {
@@ -791,10 +805,12 @@ bool IwmDevice::enable_ac_txq(uint8_t qid, uint8_t fifo) {
 
 bool IwmDevice::enable_txq(uint8_t sta_id, uint8_t qid, uint8_t fifo, uint16_t ssn, uint8_t tid, uint8_t agg) {
   const uint16_t idx = ssn & 0xFFu;
-  TxRing *ring = (qid == _auxqid)   ? &_auxq
-                 : (qid == _monqid) ? &_monq
-                 : (qid == _aggqid) ? &_aggq
-                                    : &_cmdq;
+  TxRing *ring = &_cmdq;
+  if (qid == _auxqid) ring = &_auxq;
+  else if (qid == _monqid) ring = &_monq;
+  else if (qid == _aggqid) ring = &_aggq;
+  else if (qid >= IWM_DQA_MIN_MGMT_QUEUE && qid < IWM_DQA_MIN_MGMT_QUEUE + IWM_DQA_NUM_MGMT_QUEUES)
+    ring = &_sta_q[qid - IWM_DQA_MIN_MGMT_QUEUE];
   ring->cur = idx;
   ring->tail = idx;
   ring->queued = 0;
@@ -1285,6 +1301,42 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
             _agg_stats.last_fail_status = tx_status;
           }
         }
+      } else if (qid >= IWM_DQA_MIN_MGMT_QUEUE && qid < IWM_DQA_MIN_MGMT_QUEUE + IWM_DQA_NUM_MGMT_QUEUES && _sta_active) {
+        TxRing &sr = _sta_q[qid - IWM_DQA_MIN_MGMT_QUEUE];
+        uint8_t frame_count = 1;
+        uint32_t init_rate = 0;
+        uint16_t tx_status = 0;
+        uint16_t next_tail = static_cast<uint16_t>((idx + 1u) % IWM_TX_RING_COUNT);
+        if (pay_len >= 40) {
+          frame_count = pay[0];
+          std::memcpy(&init_rate, pay + 4, 4);
+          init_rate = le32toh(init_rate);
+          std::memcpy(&tx_status, pay + 36, 2);
+          tx_status = le16toh(tx_status);
+          const size_t ssn_off = 36u + size_t(frame_count) * 4u;
+          if (frame_count > 0 && ssn_off + 4u <= pay_len) {
+            uint32_t raw_ssn = 0;
+            std::memcpy(&raw_ssn, pay + ssn_off, 4);
+            next_tail = static_cast<uint16_t>(le32toh(raw_ssn) & (IWM_TX_RING_COUNT - 1u));
+          }
+        }
+        const uint16_t advance = static_cast<uint16_t>((next_tail - sr.tail) & (IWM_TX_RING_COUNT - 1u));
+        const uint16_t reclaim = (advance > 0 && advance <= sr.queued) ? advance : (sr.queued > 0 ? 1u : 0u);
+        for (uint16_t k = 0; k < reclaim; k++) {
+          const uint16_t slot_idx = sr.tail;
+          reset_sched(qid, slot_idx, IWM_STATION_ID);
+          sr.tail = static_cast<uint16_t>((slot_idx + 1u) % IWM_TX_RING_COUNT);
+          if (sr.queued > 0) sr.queued--;
+        }
+        _sta_last_tx_status = tx_status;
+        const uint8_t st_code = static_cast<uint8_t>(tx_status & 0xFFu);
+        if (st_code == 0x01 || st_code == 0x02) _sta_tx_acked++;
+        else _sta_tx_failed++;
+        if (_sta_tx_acked + _sta_tx_failed <= 16) {
+          _log("station: tx-done qid=" + std::to_string(qid) + " idx=" + std::to_string(idx) +
+               " fc=" + std::to_string(frame_count) + " status=0x" + hex16(tx_status) +
+               " rate=0x" + hex32(init_rate) + " pay_len=" + std::to_string(pay_len));
+        }
       }
     } else if (_opt.verbose && _other_notif_logged < 12) {
       _other_notif_logged++;
@@ -1311,6 +1363,7 @@ void IwmDevice::deliver_rx_frame(const RxFrame &rf) {
   f.rssi_dbm = rf.dbm;
   f.rate_n_flags = rf.rate_n_flags;
   f.tsf = 0;
+  f.status = rf.status;
   (*_active_rx_cb)(f);
 }
 
@@ -1415,6 +1468,7 @@ void IwmDevice::handle_rx_mpdu(const uint8_t *payload, size_t payload_len, const
     f.rssi_dbm = rf.dbm;
     f.rate_n_flags = rf.rate_n_flags;
     f.tsf = le64toh(desc->v1.tsf_on_air_rise);
+    f.status = rf.status;
     (*on_rx)(f);
   }
   _active_rx_cb = prev;
@@ -1732,10 +1786,12 @@ bool IwmDevice::send_mac_ctxt(uint32_t action, const uint8_t mac[6]) {
   static constexpr uint8_t kBcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xFF, 0x94, 0x73};
   iwm_mac_ctx_cmd cmd{};
-  cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  /* ROLE SWAP EXPERIMENT: listener owns MAC1/TSF B, STA owns MAC0/TSF A
+   * (matches the verified PoC COEX-SHARED layout). */
+  cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   cmd.action = htole32(action);
   cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
-  cmd.tsf_id = htole32(IWM_TSF_ID_A);
+  cmd.tsf_id = htole32(IWM_TSF_ID_B);
   std::memcpy(cmd.node_addr, mac, 6);
   /* When IN_PROMISC is cleared for an active RX Block Ack peer station, set the
    * AWDL BSSID so Intel firmware keeps accepting unicast AWDL frames and sends
@@ -1780,7 +1836,7 @@ bool IwmDevice::send_binding(uint32_t action) {
   iwm_binding_cmd cmd{};
   cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
   cmd.action = htole32(action);
-  cmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   for (unsigned i = 1; i < IWM_MAX_MACS_IN_BINDING; i++) cmd.macs[i] = htole32(IWM_FW_CTXT_INVALID);
   cmd.phy = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
   cmd.lmac_id = htole32((_channel <= 14 || !_fw.has_capa(IWM_UCODE_TLV_CAPA_CDB_SUPPORT))
@@ -1803,7 +1859,7 @@ bool IwmDevice::add_monitor_sta() {
   iwm_add_sta_cmd cmd{};
   cmd.sta_id = IWM_MONITOR_STA_ID;
   if (_fw.has_api(IWM_UCODE_TLV_API_STA_TYPE)) cmd.station_type = IWM_STA_GENERAL_PURPOSE;
-  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   /* Advertise supported width + 2SS MIMO (on 2x2 cards like 9560) so monitor TX
    * can use 2-stream HT MCS 15 (0xC10F/0xE10F) and 40/80 MHz rates cleanly. */
   const uint8_t tx_ant = valid_tx_ant();
@@ -1855,7 +1911,7 @@ bool IwmDevice::send_mcast_filter_pass_all() {
 
 bool IwmDevice::send_mac_power() {
   iwm_mac_power_cmd cmd{};
-  cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   cmd.keep_alive_seconds = htole16(25);
   return send_cmd(IWM_MAC_PM_POWER_TABLE, &cmd, sizeof(cmd), false) == 0;
 }
@@ -1869,7 +1925,7 @@ bool IwmDevice::send_time_quota() {
   for (unsigned i = 0; i < IWM_MAX_BINDINGS; i++) {
     cmd.quotas[i].id_and_color = htole32(IWM_FW_CTXT_INVALID);
   }
-  cmd.quotas[0].id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.quotas[0].id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   cmd.quotas[0].quota = htole32(IWM_MAX_QUOTA);
   return send_cmd(IWM_TIME_QUOTA_CMD, &cmd, sizeof(cmd), false) == 0;
 }
@@ -2189,7 +2245,7 @@ int IwmDevice::peer_station(const uint8_t peer[6], bool for_tx_agg) {
   iwm_add_sta_cmd cmd{};
   cmd.sta_id = sta_id;
   if (_fw.has_api(IWM_UCODE_TLV_API_STA_TYPE)) cmd.station_type = IWM_STA_LINK;
-  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   std::memcpy(cmd.addr, peer, 6);
   cmd.tid_disable_tx = htole16(0xFFFFu);
   const bool wide = _width_mhz >= 80 && _channel > 14;
@@ -2229,7 +2285,7 @@ bool IwmDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
   if (((p.valid >> tid) & 1u) && p.token[tid] != token) {
     iwm_add_sta_cmd rm{};
     rm.sta_id = sta_id;
-    rm.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    rm.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
     rm.add_modify = IWM_STA_MODE_MODIFY;
     rm.remove_immediate_ba_tid = static_cast<uint8_t>(tid);
     rm.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
@@ -2243,7 +2299,7 @@ bool IwmDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
   if (!((p.valid >> tid) & 1u)) {
     iwm_add_sta_cmd cmd{};
     cmd.sta_id = sta_id;
-    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
     cmd.add_modify = IWM_STA_MODE_MODIFY;
     cmd.add_immediate_ba_tid = static_cast<uint8_t>(tid);
     cmd.add_immediate_ba_ssn = htole16(ssn);
@@ -2266,7 +2322,7 @@ bool IwmDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     if (baid >= 0x7Fu || baid >= RxReorder::kMaxBaid) {
       iwm_add_sta_cmd rm{};
       rm.sta_id = sta_id;
-      rm.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+      rm.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
       rm.add_modify = IWM_STA_MODE_MODIFY;
       rm.remove_immediate_ba_tid = static_cast<uint8_t>(tid);
       rm.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
@@ -2304,7 +2360,7 @@ bool IwmDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
     const uint8_t sta_id = peer_sta_id(i);
     iwm_add_sta_cmd cmd{};
     cmd.sta_id = sta_id;
-    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
     cmd.add_modify = IWM_STA_MODE_MODIFY;
     cmd.remove_immediate_ba_tid = static_cast<uint8_t>(tid);
     cmd.modify_mask = IWM_STA_MODIFY_REMOVE_BA_TID;
@@ -2474,7 +2530,7 @@ bool IwmDevice::agg_enable(bool on) {
 
     iwm_add_sta_cmd cmd{};
     cmd.sta_id = _agg_sta_id;
-    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
     cmd.add_modify = IWM_STA_MODE_MODIFY;
     cmd.modify_mask = IWM_STA_MODIFY_QUEUES | IWM_STA_MODIFY_TID_DISABLE_TX;
     cmd.tfd_queue_msk = htole32(1u << _aggqid);
@@ -2503,7 +2559,7 @@ bool IwmDevice::agg_enable(bool on) {
      * via SCD_QUEUE_CFG(disable), matching hal_iwm/power.cpp:479-493. */
     iwm_add_sta_cmd cmd{};
     cmd.sta_id = _agg_sta_id;
-    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
     cmd.add_modify = IWM_STA_MODE_MODIFY;
     cmd.modify_mask = IWM_STA_MODIFY_TID_DISABLE_TX;
     cmd.tid_disable_tx = htole16(0xFFFFu);
@@ -2523,7 +2579,7 @@ bool IwmDevice::agg_pause(bool on) {
   if (!_agg_active || _agg_sta_id == 0 || !healthy()) return !on;
   iwm_add_sta_cmd cmd{};
   cmd.sta_id = _agg_sta_id;
-  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(0, 0));
+  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
   cmd.add_modify = IWM_STA_MODE_MODIFY;
   cmd.station_flags_msk = htole32(IWM_STA_FLG_DISABLE_TX);
   cmd.station_flags = htole32(on ? IWM_STA_FLG_DISABLE_TX : 0u);
@@ -2645,6 +2701,15 @@ void IwmDevice::kick_agg() {
 
 bool IwmDevice::set_promiscuous(bool on) {
   if (on == _promisc) return true;
+  /* A station on the listener's channel needs the listener NOT promiscuous:
+   * with IN_PROMISC the firmware hands the station's unicast frames up as
+   * listener RX (status 0x071b) and sends no hardware ACK, so the AP retries
+   * and its rate control collapses the link to 6 Mb/s legacy (ForbiddenItlwm
+   * iface108; WiFi+AirDrop concurrent mode 2026-12-27: 0.5 vs 2.5+ MB/s). */
+  if (on && (_sta_active || _sta_mac_added)) {
+    _log("Block Ack: promiscuous on refused while the station is active");
+    return true;
+  }
   const bool prev = _promisc;
   _promisc = on;
   if (!_mac_added || !healthy()) return true;
@@ -2728,7 +2793,11 @@ bool IwmDevice::set_channel(uint8_t channel, unsigned width_mhz) {
 bool IwmDevice::set_mac_address(const uint8_t mac[6]) {
   if (std::memcmp(_mon_mac.data(), mac, 6) == 0) return true;
   clear_all_rx_ba(true);
-  _promisc = true;
+  /* awdld sets its address right after connecting (1 s after the station
+   * associated). Keep IN_PROMISC off while a station lives on this channel:
+   * turning it back on here used to silently undo sta_join()'s promisc off
+   * and made the AP drop the station to 6 Mb/s legacy. */
+  _promisc = !(_sta_active || _sta_mac_added);
   std::memcpy(_mon_mac.data(), mac, 6);
   return send_mac_ctxt(IWM_FW_CTXT_ACTION_MODIFY, mac);
 }
@@ -2887,6 +2956,17 @@ bool IwmDevice::recover(std::string &error) {
   _fw_error = false;
   _mac_added = false;
   _promisc = true;
+  _sta_active = false;
+  _sta_assoc = false;
+  _sta_leave_pending = false;
+  _sta_mac_added = false;
+  _sta_binding_added = false;
+  _sta_time_event_active = false;
+  _sta_ptk_valid = _sta_gtk_valid = false;
+  _sta_ba_tids = 0;
+  _sta_ba_pending.clear();
+  std::memset(_sta_baid, 0xff, sizeof(_sta_baid));
+  for (auto &r : _sta_q) reset_tx_ring(r);
   clear_all_rx_ba(false);
   _tx_trace = {};
   _tx_trace_pos = 0;
