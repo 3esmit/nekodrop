@@ -25,6 +25,7 @@
 #include "awdl_policy.h"
 #include "awdl_schedule.h"
 #include "iwm.h"
+#include "wifi_sta.h"
 #include "pipe_server.h"
 #include "plat.h"
 #include "radio_link.h"
@@ -285,6 +286,7 @@ int main(int argc, char **argv) {
   int width_5g = 80;
   std::string country;
   std::string fw_dir;
+  std::string sta_config_path;
   uint32_t bt_coex = IWM_BT_COEX_NW; /* Balanced network coex (enabled_modules=0, matches iwx; avoids starving BT/AirPods) */
   TxRateMode tx_rate_mode = TxRateMode::Ht2ss;
   uint16_t edca_txop_us = 3008; /* 3 ms BE TXOP burst (matches ForbiddenItlwm-iwm 9560 tuning; --txop 0 disables) */
@@ -302,6 +304,8 @@ int main(int argc, char **argv) {
       for (char &c : country) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     } else if (a == "--fw-dir" && i + 1 < argc) {
       fw_dir = argv[++i];
+    } else if (a == "--sta-config" && i + 1 < argc) {
+      sta_config_path = argv[++i];
     } else if (a == "--bt-coex" && i + 1 < argc) {
       bt_coex = static_cast<uint32_t>(std::atoi(argv[++i]));
       if (bt_coex > 3) bt_coex = IWM_BT_COEX_WIFI;
@@ -324,6 +328,27 @@ int main(int argc, char **argv) {
       /* Accepted and ignored cleanly */
     } else if ((a == "--tx-window" || a == "--sta-config" || a == "--family") && i + 1 < argc) {
       i++; /* Accepted and ignored cleanly */
+    }
+  }
+
+  /* Concurrent Wi-Fi without a service that knows how to pass --sta-config yet:
+   * when the launcher gives no station config, look for a drop-in file so the
+   * stock On-Demand launch ("<ch> --width <w> --country CC") still joins Wi-Fi
+   * beside the AWDL listener. NEKODROP_IWM_STA_CONF overrides the path. */
+  if (sta_config_path.empty()) {
+    const char *env_conf = std::getenv("NEKODROP_IWM_STA_CONF");
+    if (env_conf && *env_conf && GetFileAttributesA(env_conf) != INVALID_FILE_ATTRIBUTES) {
+      sta_config_path = env_conf;
+      log_line(std::string("station: using drop-in config ") + sta_config_path);
+    } else {
+      for (const char *cand : {"C:\\ProgramData\\nekodrop\\iwm-sta.conf",
+                               "C:\\ProgramData\\nekodrop\\run\\sta.conf"}) {
+        if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
+          sta_config_path = cand;
+          log_line(std::string("station: using drop-in config ") + sta_config_path);
+          break;
+        }
+      }
     }
   }
 
@@ -365,13 +390,70 @@ int main(int argc, char **argv) {
   std::array<uint8_t, 6> own_mac = dev.hw_mac();
   own_mac[0] = (own_mac[0] | 0x02u) & ~0x01u;
 
-  if (!dev.start_monitor(static_cast<uint8_t>(init_ch), static_cast<unsigned>(width), own_mac.data())) {
+  const bool sta_first_mode = std::getenv("NEKODROP_STA_FIRST") != nullptr;
+  if (sta_first_mode) {
+    if (!dev.prepare_sta_first(static_cast<uint8_t>(init_ch), static_cast<unsigned>(width))) {
+      log_line("firmware/DMA error: prepare_sta_first failed");
+      return shutdown(true);
+    }
+  } else if (!dev.start_monitor(static_cast<uint8_t>(init_ch), static_cast<unsigned>(width), own_mac.data())) {
     log_line("firmware/DMA error: start_monitor failed");
     return shutdown(true);
   }
   if (g_stop.load()) return shutdown(false);
 
   auto stopping = []() -> bool { return g_stop.load(); };
+  std::unique_ptr<StaDeviceOf<IwmDevice>> sta_dev;
+  std::unique_ptr<WifiStation> sta;
+  std::mutex sta_tap_mu;
+  std::deque<std::vector<uint8_t>> sta_tap_q;
+  std::thread sta_tap_thread;
+  WifiStation::State published_sta_state = WifiStation::State::Idle;
+  if (!sta_config_path.empty()) {
+    StaConfig sc;
+    std::string serr;
+    if (!sc.load(sta_config_path, serr)) {
+      log_line("station: " + serr);
+    } else {
+      sta_dev = std::make_unique<StaDeviceOf<IwmDevice>>(dev);
+      sta = std::make_unique<WifiStation>(*sta_dev, [](const std::string &line) { log_line(line); });
+      if (!sta->start(sc, serr)) {
+        log_line("station: " + serr);
+        log_line("event: wifi failed");
+        sta.reset();
+        sta_dev.reset();
+      } else {
+        published_sta_state = sta->state();
+        log_line("station: config loaded, waiting for beacon");
+        if (std::getenv("NEKODROP_STA_IMMEDIATE_AUTH")) {
+          const StaParams &sp = dev.sta_params();
+          uint8_t auth[32]{};
+          auth[0] = 0xB0;
+          std::memcpy(auth + 4, sp.bssid, 6);
+          std::memcpy(auth + 10, sp.addr, 6);
+          std::memcpy(auth + 16, sp.bssid, 6);
+          auth[26] = 1; /* PoC-style 32-byte AUTH, sent before any beacon is processed */
+          TxRate r{};
+          const int rc = dev.sta_transmit(auth, sizeof(auth), r, false);
+          log_line("station: IMMEDIATE-AUTH (32B pre-beacon) submit rc=" + std::to_string(rc));
+        }
+        sta_tap_thread = std::thread([&]() {
+          std::vector<uint8_t> eth;
+          eth.reserve(2048);
+          while (!stopping()) {
+            if (!sta->tap().read(eth, 200)) { Sleep(20); continue; }
+            if (eth.empty()) continue;
+            std::lock_guard lk(sta_tap_mu);
+            if (sta_tap_q.size() < 4096) {
+              sta_tap_q.push_back(eth);
+              eth.clear();
+              eth.reserve(2048);
+            }
+          }
+        });
+      }
+    }
+  }
   PipeServer pipe(RADIO_LINK_PIPE_NAME, stopping, 1u << 19);
   if (!pipe.valid()) {
     log_line("cannot create named pipe " RADIO_LINK_PIPE_NAME);
@@ -639,6 +721,33 @@ int main(int argc, char **argv) {
     const int n = dev.poll([&](const IwmRxFrame &f) {
       rx_total++;
       if (f.len < 24) return;
+      if (sta) {
+        RxFrame rf{};
+        rf.data = f.data;
+        rf.len = f.len;
+        rf.channel = f.channel;
+        rf.dbm = f.rssi_dbm;
+        rf.rate_n_flags = f.rate_n_flags;
+        rf.status = f.status;
+        rf.tsf = f.tsf;
+        /* 9560 firmware decrypts CCMP and strips the MIC (iwlwifi mvm/rxmq.c:
+         * RX_FLAG_DECRYPTED | RX_FLAG_MIC_STRIPPED): the frame ends at the
+         * IP payload itself (DHCP OFFER: IP total length 328 = 336 - LLC 8),
+         * so WifiStation must not cut 8 more bytes. */
+        rf.mic_stripped = true;
+        if (sta->owns(rf)) {
+          /* Protected frame: CCMP + DEC_DONE(0x0800) + MIC_OK(0x0040) means the
+           * firmware decrypted it (iwl_mvm_set_mac80211_rx_flag checks MIC_OK
+           * for CCM). */
+          const bool prot = (f.data[1] & 0x40) != 0;
+          const bool dec = prot && (f.status & 0x0700u) == 0x0200u && (f.status & 0x0840u) == 0x0840u;
+          const bool bad = prot && !dec;
+          if (dec) dev.note_sta_rx_decrypted();
+          if (bad) dev.note_sta_rx_dec_error();
+          sta->on_frame(rf);
+          return;
+        }
+      }
       /* Drop own transmitted frames */
       if (std::memcmp(f.data + 10, own_mac.data(), 6) == 0) return;
 
@@ -733,6 +842,38 @@ int main(int argc, char **argv) {
       }
     });
 
+    dev.sta_service();
+    if (sta) {
+      {
+        std::deque<std::vector<uint8_t>> local;
+        {
+          std::lock_guard lk(sta_tap_mu);
+          local.swap(sta_tap_q);
+        }
+        if (!local.empty()) {
+          sta->begin_tx_batch();
+          for (auto &eth : local)
+            if (eth.size() >= 14) sta->on_ethernet(eth.data(), eth.size());
+          sta->flush_tx();
+        }
+      }
+      sta->tick(now_us());
+      if (sta->state() != published_sta_state) {
+        published_sta_state = sta->state();
+        if (published_sta_state == WifiStation::State::Failed && !sta->unsupported().empty())
+          log_line("event: wifi-unsupported " + sta->unsupported());
+        log_line(std::string("event: wifi ") + sta->state_name());
+      }
+      std::vector<uint8_t> ans;
+      while (sta->take_addba(ans)) {
+        TxRate r{};
+        const bool prot = ans.size() > 1 && (ans[1] & 0x40) != 0;
+        if (dev.sta_transmit(ans.data(), ans.size(), r, prot) < 0) {
+          sta->requeue_addba(std::move(ans));
+          break;
+        }
+      }
+    }
     if (n < 0 || !dev.healthy()) {
       const auto err_tp = std::chrono::steady_clock::now();
       if (std::chrono::duration_cast<std::chrono::seconds>(err_tp - last_recovery).count() >= 15) {
@@ -764,6 +905,7 @@ int main(int argc, char **argv) {
           }
           tx_boot_base = dev.tx_acked_count() + dev.tx_failed_count();
           tx_hold_until_us = now_us() + 150000;
+          if (sta) sta->rejoin("firmware recovery");
           continue;
         }
         log_line("firmware/DMA error: recovery failed: " + rec_err);
@@ -774,6 +916,7 @@ int main(int argc, char **argv) {
       break;
     }
     if (any_rx) pipe.flush_send();
+    dev.sta_service();
 
     /* Process queued RX Block Ack ADDBA / DELBA actions OUTSIDE dev.poll() so
      * synchronous firmware commands (ADD_STA, MAC_CONTEXT_CMD) never re-enter poll_once(). */
@@ -822,7 +965,7 @@ int main(int argc, char **argv) {
           }
           log_line("Block Ack: retired idle RX session(s) after 60 s");
         }
-        if (!dev.has_rx_ba() && agg.step != TxAggState::Agreed && !dev.promiscuous()) {
+        if (!dev.has_rx_ba() && agg.step != TxAggState::Agreed && !dev.promiscuous() && !sta) {
           dev.set_promiscuous(true);
         }
       }
@@ -987,10 +1130,32 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(as.acked),
                     static_cast<unsigned long long>(as.singles),
                     as.last_rate);
+      char stbuf[512];
+      stbuf[0] = 0;
+      if (sta) {
+        const auto &xs = sta->rx_stats();
+        std::snprintf(stbuf, sizeof(stbuf),
+                      " st_data=%llu st_unic=%llu st_undec=%llu st_notllc=%llu st_tapfail=%llu"
+                      " st_rxpkt=%llu st_dec=%llu st_decerr=%llu st_txok=%llu st_txfail=%llu"
+                      " st_rate=0x%08X st_rw=%u st_rmcs=%u st_urate=0x%08X st_dbm=%d"
+                      " st_ul=%llu st_uh=%llu st_uv=%llu",
+                      static_cast<unsigned long long>(xs.data), static_cast<unsigned long long>(xs.unicast),
+                      static_cast<unsigned long long>(xs.undecrypted), static_cast<unsigned long long>(xs.not_llc),
+                      static_cast<unsigned long long>(xs.tap_failed), static_cast<unsigned long long>(sta->rx_packets()),
+                      static_cast<unsigned long long>(dev.sta_rx_decrypted()),
+                      static_cast<unsigned long long>(dev.sta_rx_dec_errors()),
+                      static_cast<unsigned long long>(dev.sta_tx_acked()),
+                      static_cast<unsigned long long>(dev.sta_tx_failed()),
+                      xs.last_rate, unsigned(xs.last_rate_width), unsigned(xs.last_rate_mcs),
+                      xs.last_unicast_rate, int(xs.last_dbm),
+                      static_cast<unsigned long long>(xs.uni_legacy),
+                      static_cast<unsigned long long>(xs.uni_ht),
+                      static_cast<unsigned long long>(xs.uni_vht));
+      }
       log_line("stats ch=" + std::to_string(active_ch) + " rx=" + std::to_string(rx_total) +
                " awdl=" + std::to_string(rx_awdl) + " fwd=" + std::to_string(rx_fwd) +
                " tx=" + std::to_string(tx_sent) + " ack=" + std::to_string(dev.tx_acked_count()) +
-               " fail=" + std::to_string(dev.tx_failed_count()) + rbuf);
+               " fail=" + std::to_string(dev.tx_failed_count()) + rbuf + stbuf);
     }
 
     if (n == 0 && tx_q.empty()) delay_us(200);
@@ -998,5 +1163,7 @@ int main(int argc, char **argv) {
 
   g_stop.store(true);
   if (reader.joinable()) reader.join();
+  if (sta_tap_thread.joinable()) sta_tap_thread.join();
+  if (sta) sta->stop();
   return shutdown(failed);
 }
