@@ -539,6 +539,18 @@ fn expire_calls(session: &Session, plugin: &PluginBridgeEngine) {
     });
 }
 
+// Subscribe before spawning so a login/logout during startup isn't lost.
+fn lyra_identity_change(protocol: &str, mode: &str) -> impl std::future::Future<Output = ()> {
+    let changes = (protocol == "xiaomi-lyra" && mode != "everyone")
+        .then(|| crate::xiaomi_account::ACCOUNT_CHANGED.subscribe());
+    async move {
+        match changes {
+            Some(mut rx) => { let _ = rx.changed().await; }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 async fn supervise(
     launch: Launch,
     session: Arc<Session>,
@@ -558,6 +570,8 @@ async fn supervise(
         if net.0.is_empty() && !launch.runs_without_lan() {
             launch.emit("protocol.waiting", json!({"reason":"no LAN"}));
         } else {
+            let identity = lyra_identity_change(&launch.name, &settings.xiaomi_mode);
+            tokio::pin!(identity);
             match launch.spawn(settings, &net).await {
                 Ok(mut child) => {
                     if config.borrow().is_none() || config.has_changed().is_err() {
@@ -590,6 +604,7 @@ async fn supervise(
                     loop {
                         tokio::select! {
                             _ = config.changed() => break,
+                            _ = &mut identity => break,
                             _ = tick.tick(), if launch.name != "airdrop" => {
                                 let plugin = launch.plugin.as_deref();
                                 if let Some(p) = plugin { expire_calls(&session, p); }
@@ -835,6 +850,23 @@ mod tests {
                 adapter.apply(&settings);
                 assert!(!updates.has_changed().unwrap());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn xiaomi_identity_change_only_restarts_account_lyra() {
+        let account = lyra_identity_change("xiaomi-lyra", "account");
+        let public = lyra_identity_change("xiaomi-lyra", "everyone");
+        let qr = lyra_identity_change("xiaomi", "account");
+        crate::xiaomi_account::ACCOUNT_CHANGED.send_replace(());
+        let replacement = lyra_identity_change("xiaomi-lyra", "account");
+        tokio::select! {
+            biased;
+            _ = public => panic!("public worker restarted"),
+            _ = qr => panic!("QR worker restarted"),
+            _ = replacement => panic!("new worker received a stale signal"),
+            _ = account => (),
+            _ = sleep(Duration::from_secs(1)) => panic!("old worker missed identity change"),
         }
     }
 

@@ -124,14 +124,19 @@ fn browse(mdns: &ServiceDaemon, local: Ipv4Addr, prefix: u8, seen: mpsc::Sender<
 pub(super) fn load(rx: bool) -> Result<Account> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
         .join("nekodrop");
+    let sender = Account::load(root.join("xiaomi-account"))?;
     if rx && root.join("xiaomi-account-receive/device.json").is_file() {
-        let a = Account::load(root.join("xiaomi-account-receive"))?;
-        ensure(a.kind == 21, "invalid receiver identity")?;
-        return Ok(a);
+        let receiver = Account::load(root.join("xiaomi-account-receive"))?;
+        return matching_receiver(&sender, receiver);
     }
-    let a = Account::load(root.join("xiaomi-account"))?;
-    ensure(!rx || a.kind == 21, "register receive identity first")?;
-    Ok(a)
+    ensure(!rx || sender.kind == 21, "register receive identity first")?;
+    Ok(sender)
+}
+
+// Separate receiver registration can finish after a new sender signs in.
+fn matching_receiver(sender: &Account, receiver: Account) -> Result<Account> {
+    ensure(receiver.kind == 21 && receiver.uid == sender.uid, "invalid receiver identity")?;
+    Ok(receiver)
 }
 const SETUP: Duration = Duration::from_secs(55);
 async fn transmit(job: Job, endpoint: SocketAddrV4, paths: Vec<PathBuf>, leaf: Option<Arc<[u8]>>) -> Result<&'static str> {
@@ -518,15 +523,19 @@ pub async fn run(opts: PluginLaunchOptions) -> Result<()> {
     }
     updates.close();
     #[cfg(windows)]
-    if let Some((stop, worker)) = ble {
+    if let Some((stop, _)) = &ble {
         let _ = stop.send(true);
+    }
+    // Stop authenticated receivers without waiting for radio cleanup.
+    tasks.shutdown().await;
+    #[cfg(windows)]
+    if let Some((_, worker)) = ble {
         let _ = worker.await;
     }
     if let Some((stop, task)) = public_listener {
         let _ = stop.send(true);
         let _ = task.await;
     }
-    tasks.shutdown().await;
     let lost: Vec<String> = jobs
         .lock()
         .unwrap()
@@ -612,6 +621,21 @@ fn public_advertisement_is_discoverable() {
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    #[test]
+    fn account_switch_rejects_previous_receiver() {
+        let mut sender = Account::fixture();
+        sender.uid = "current".into();
+        let receiver = |uid: &str, kind| {
+            let mut account = Account::fixture();
+            account.uid = uid.into();
+            account.kind = kind;
+            account
+        };
+        assert!(matching_receiver(&sender, receiver("previous", 21)).is_err());
+        assert!(matching_receiver(&sender, receiver("current", 4)).is_err());
+        assert!(matching_receiver(&sender, receiver("current", 21)).is_ok());
+    }
 
     fn update(leaf: Option<u8>) -> Seen {
         Seen {

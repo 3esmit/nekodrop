@@ -60,6 +60,10 @@ started the receiver first, the worker checks its authenticated certificate
 against the BLE result before enabling maintenance on the existing connection.
 The desktop's Everyone mode does not use this BLE path.
 
+Signing out or signing in again restarts the same-account worker. This ends
+its transfers and clears its peers and pending offers. Everyone mode and
+the separate QR receiver are unaffected by this restart.
+
 An idle, verified receiver checks for the phone's Mi Share service every
 5 seconds. A service withdrawal hides the phone without closing the session.
 File reception pauses polling. BLE waits up to 15 seconds for LAN takeover
@@ -113,6 +117,9 @@ Windows 同账号模式下，登录小米账号后，Lyra 会同时使用 mDNS �
 BLE 和 LAN 的设备证书一致且清理成功后，才会发布 BLE 设备。
 相同 IP 和端口共用一个条目。如果 mDNS 先启动了接收任务，程序会核对该连接已认证的
 设备证书与 BLE 验证结果，匹配后直接在原连接上维护状态。电脑端“所有人”模式不启用此 BLE 流程。
+
+退出小米账号或重新登录会重启同账号模式的 Lyra 进程，结束该进程的传输并清除旧设备和待处理请求。
+这一重启不影响“所有人”模式或独立的扫码接收功能。
 
 已验证的接收端空闲时每 5 秒查询一次小米互传服务。手机撤销服务时隐藏设备但保留连接，
 接收文件期间暂停查询。BLE 等待 LAN 接管最多 15 秒，超时后恢复发现；如果 LAN 在扫描
