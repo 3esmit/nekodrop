@@ -399,7 +399,7 @@ int main(int argc, char **argv) {
     } else if (a == "--he80" || a == "--json-events" || a == "--aggregate" ||
                a == "--fast-unlock" || a == "--coex-plan") {
       /* Accepted and ignored cleanly */
-    } else if ((a == "--tx-window" || a == "--sta-config" || a == "--family") && i + 1 < argc) {
+    } else if ((a == "--tx-window" || a == "--family") && i + 1 < argc) {
       i++; /* Accepted and ignored cleanly */
     }
   }
@@ -479,7 +479,7 @@ int main(int argc, char **argv) {
   std::unique_ptr<StaDeviceOf<IwmDevice>> sta_dev;
   std::unique_ptr<WifiStation> sta;
   std::mutex sta_tap_mu;
-  std::deque<std::vector<uint8_t>> sta_tap_q;
+  std::deque<std::pair<std::vector<uint8_t>, uint64_t>> sta_tap_q;
   std::thread sta_tap_thread;
   WifiStation::State published_sta_state = WifiStation::State::Idle;
   if (!sta_config_path.empty()) {
@@ -518,7 +518,7 @@ int main(int argc, char **argv) {
             if (eth.empty()) continue;
             std::lock_guard lk(sta_tap_mu);
             if (sta_tap_q.size() < 4096) {
-              sta_tap_q.push_back(eth);
+              sta_tap_q.emplace_back(eth, now_us());
               eth.clear();
               eth.reserve(2048);
             }
@@ -657,6 +657,10 @@ int main(int argc, char **argv) {
   bool failed = false;
 
   uint64_t rx_total = 0, rx_awdl = 0, rx_fwd = 0, tx_sent = 0;
+  /* Main-loop time accounting, printed with the 10 s stats line. */
+  uint64_t prof_loops = 0, prof_poll_us = 0, prof_sta_us = 0, prof_wait_us = 0;
+  uint64_t tapq_sum_us = 0, tapq_max_us = 0, tapq_frames = 0;
+  uint64_t last_busy_us = now_us();
   uint64_t tx_boot_base = 0;
   uint64_t tx_hold_until_us = 0;
   unsigned recoveries = 0;
@@ -669,6 +673,10 @@ int main(int argc, char **argv) {
   uint64_t scan_started_ms = 0;
 
   while (!stopping()) {
+    const uint64_t prof_t0 = now_us();
+    const uint64_t prof_tx_prev = tx_sent;
+    const uint64_t prof_stx_prev = dev.sta_tx_submitted();
+    prof_loops++;
     local_q.clear();
     {
       std::lock_guard lk(pipe_mu);
@@ -948,18 +956,27 @@ int main(int argc, char **argv) {
       }
     });
 
+    prof_poll_us += now_us() - prof_t0;
+    const uint64_t prof_sta_t0 = now_us();
     dev.sta_service();
     if (sta) {
       {
-        std::deque<std::vector<uint8_t>> local;
+        std::deque<std::pair<std::vector<uint8_t>, uint64_t>> local;
         {
           std::lock_guard lk(sta_tap_mu);
           local.swap(sta_tap_q);
         }
         if (!local.empty()) {
+          const uint64_t tnow = now_us();
+          for (auto &e : local) {
+            const uint64_t age = tnow - e.second;
+            tapq_sum_us += age;
+            if (age > tapq_max_us) tapq_max_us = age;
+            tapq_frames++;
+          }
           sta->begin_tx_batch();
-          for (auto &eth : local)
-            if (eth.size() >= 14) sta->on_ethernet(eth.data(), eth.size());
+          for (auto &e : local)
+            if (e.first.size() >= 14) sta->on_ethernet(e.first.data(), e.first.size());
           sta->flush_tx();
         }
       }
@@ -978,6 +995,16 @@ int main(int argc, char **argv) {
           sta->requeue_addba(std::move(ans));
           break;
         }
+      }
+    }
+    prof_sta_us += now_us() - prof_sta_t0;
+    /* CSR_INT is not read in the hot path (see IwmDevice::poll_once); check
+     * fatal interrupt bits once per 100 ms instead. */
+    {
+      static uint64_t intr_check_us = 0;
+      if (now_us() - intr_check_us >= 100000ull) {
+        intr_check_us = now_us();
+        dev.poll_intr_now();
       }
     }
     if (n < 0 || !dev.healthy()) {
@@ -1308,13 +1335,63 @@ int main(int argc, char **argv) {
                       static_cast<unsigned long long>(xs.uni_ht),
                       static_cast<unsigned long long>(xs.uni_vht));
       }
+      {
+        uint64_t rn = 0, rus = 0, wn = 0, wus = 0;
+        dev.io_stats(rn, rus, wn, wus);
+        static uint64_t last_rn = 0, last_rus = 0, last_wn = 0, last_wus = 0;
+        {
+          static uint64_t last_rb = 0;
+          const uint64_t rb = dev.rb_processed();
+          log_line("rb: n=" + std::to_string(rb - last_rb));
+          last_rb = rb;
+          log_line("tapq: n=" + std::to_string(tapq_frames) +
+                   " avg_us=" + std::to_string(tapq_frames ? tapq_sum_us / tapq_frames : 0) +
+                   " max_us=" + std::to_string(tapq_max_us));
+          tapq_sum_us = tapq_max_us = tapq_frames = 0;
+        }
+        log_line("prof: loops=" + std::to_string(prof_loops) +
+                 " poll_ms=" + std::to_string(prof_poll_us / 1000) +
+                 " sta_ms=" + std::to_string(prof_sta_us / 1000) +
+                 " wait_ms=" + std::to_string(prof_wait_us / 1000) +
+                 " io_rd=" + std::to_string(rn - last_rn) + "/" +
+                 std::to_string((rus - last_rus) / 1000) + "ms" +
+                 " io_wr=" + std::to_string(wn - last_wn) + "/" +
+                 std::to_string((wus - last_wus) / 1000) + "ms");
+        last_rn = rn; last_rus = rus; last_wn = wn; last_wus = wus;
+        prof_loops = prof_poll_us = prof_sta_us = prof_wait_us = 0;
+      }
+      if (sta) {
+        const auto tw = sta->tap().write_stats();
+        static uint64_t tw_w_prev = 0, tw_t_prev = 0;
+        const uint64_t dw = tw.writes - tw_w_prev, dt = tw.total_us - tw_t_prev;
+        tw_w_prev = tw.writes;
+        tw_t_prev = tw.total_us;
+        log_line("tap: writes=" + std::to_string(dw) + " avg_us=" + std::to_string(dw ? dt / dw : 0) +
+                 " max_us=" + std::to_string(tw.max_us) + " qmax=" + std::to_string(tw.queued_max) +
+                 " drops=" + std::to_string(tw.drops) + " failed=" + std::to_string(tw.failed));
+      }
       log_line("stats ch=" + std::to_string(active_ch) + " rx=" + std::to_string(rx_total) +
                " awdl=" + std::to_string(rx_awdl) + " fwd=" + std::to_string(rx_fwd) +
                " tx=" + std::to_string(tx_sent) + " ack=" + std::to_string(dev.tx_acked_count()) +
                " fail=" + std::to_string(dev.tx_failed_count()) + rbuf + stbuf);
+      log_line("sagg: sub=" + std::to_string(dev.sta_agg_submitted()) +
+               " txresp=" + std::to_string(dev.sta_agg_txresp()) +
+               " ba=" + std::to_string(dev.sta_agg_notifs()) +
+               " txed=" + std::to_string(dev.sta_agg_txed()) +
+               " acked=" + std::to_string(dev.sta_agg_acked()) +
+               " q=" + std::to_string(dev.sta_tx_agg_queued()) +
+               " on=" + std::string(dev.sta_tx_agg_ready() ? "1" : "0"));
     }
 
-    if (n == 0 && tx_q.empty()) delay_us(200);
+    if (n > 0 || tx_sent != prof_tx_prev || dev.sta_tx_submitted() != prof_stx_prev) last_busy_us = now_us();
+    if (n == 0 && tx_q.empty()) {
+      const uint64_t w0 = now_us();
+      /* Spin briefly while traffic is flowing; once idle for 20 ms block in
+       * Sleep(1) (timeBeginPeriod(1) is active) instead of burning a core. */
+      if (w0 - last_busy_us < 1000) delay_us(200);
+      else Sleep(1);
+      prof_wait_us += now_us() - w0;
+    }
   }
 
   g_stop.store(true);
