@@ -111,7 +111,9 @@ async fn run_worker(check: Check) -> Result<(), Box<dyn std::error::Error>> {
                         if check == Check::Quit && line.contains("starting account authentication") {
                             return Ok(());
                         }
-                        if line.contains("no verified peer") { return Err("first round failed".into()); }
+                        if line.contains("no verified peer") || line.starts_with("Lyra BLE: discovery failed") {
+                            return Err(line.into());
+                        }
                     } else if check == Check::Maintenance {
                         if let Some(start) = line.strip_prefix("Lyra LAN: maintenance started; receiver=") {
                             let id = start.strip_suffix(" report=Visibility(true)")
@@ -141,19 +143,19 @@ async fn run_worker(check: Check) -> Result<(), Box<dyn std::error::Error>> {
         }
     }).await;
     let quit = std::time::Instant::now();
-    worker
+    let sent = worker
         .stdin
         .take()
         .unwrap()
         .write_all(b"{\"do\":\"quit\"}\n")
-        .await?;
-    // Let a slow cleanup finish before asserting the host's shutdown budget.
-    assert!(timeout(Duration::from_secs(12), worker.wait())
-        .await??
-        .success());
+        .await;
+    // Always allow cleanup, but report the original failure before any shutdown errors.
+    let exit = timeout(Duration::from_secs(12), worker.wait()).await;
     let elapsed = quit.elapsed();
-    assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
     result??;
+    sent?;
+    assert!(exit??.success());
+    assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
     if check == Check::Quit {
         let mut verified = false;
         while let Some(line) = logs.next_line().await? {

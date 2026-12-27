@@ -552,6 +552,16 @@ fn check_notify(
     Ok(true)
 }
 
+// Close even on failure. The original error wins, but a failed close still blocks publication.
+fn after_close<T>(
+    result: windows::core::Result<T>,
+    closed: windows::core::Result<()>,
+) -> windows::core::Result<T> {
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
 fn inspect(
     device: &BluetoothLEDevice,
     context: &mut Context,
@@ -602,8 +612,7 @@ fn inspect(
                     .Session()
                     .and_then(|session| session.MaxPduSize())
                     .and_then(|mtu| check_notify(&ch, mtu, account, &writer, context));
-                service.Close()?;
-                return result;
+                return after_close(result, service.Close());
             }
             service.Close()?;
         }
@@ -654,20 +663,31 @@ fn interrupted(stop: &watch::Receiver<bool>, duration: Duration) -> bool {
     }
 }
 
-fn attempt(context: &mut Context, account: Account, mode: ScanMode) -> windows::core::Result<bool> {
+// WinRT messages can contain device details. Only report a fixed stage and HRESULT.
+fn discovery_error(stage: &'static str) -> impl FnOnce(windows::core::Error) -> String {
+    move |error| {
+        format!(
+            "discovery failed at {stage} (HRESULT 0x{:08X})",
+            error.code().0
+        )
+    }
+}
+
+fn attempt(context: &mut Context, account: Account, mode: ScanMode) -> Result<bool, String> {
     let candidate = scan(account_hint(&account.uid), mode, &context.stop, || {
         context.lan_active()
-    })?;
+    })
+    .map_err(discovery_error("scan"))?;
     let Some((addr, kind)) = candidate.unique() else {
         return Ok(false);
     };
     let device = setup(&context.stop, async {
         gatt(BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, kind)?)
             .await
-    })?;
+    })
+    .map_err(discovery_error("device setup"))?;
     let result = inspect(&device, context, account);
-    device.Close()?;
-    result
+    after_close(result, device.Close()).map_err(discovery_error("GATT"))
 }
 
 type Maintained = watch::Receiver<std::collections::HashSet<SocketAddrV4>>;
@@ -765,7 +785,7 @@ pub(in crate::lyra) fn discover(
         };
         let result = (|| {
             if runtime.is_none() {
-                runtime = Some(Runtime::start()?);
+                runtime = Some(Runtime::start().map_err(discovery_error("WinRT initialization"))?);
             }
             attempt(&mut context, account, mode)
         })();
@@ -788,13 +808,12 @@ pub(in crate::lyra) fn discover(
                 published = true;
             }
             other => {
-                let offline = matches!(other, (Ok(true), Handoff::AwaitingLan));
-                let delay = retry.next(offline);
-                let reason = if offline {
-                    "authenticated; waiting for LAN"
-                } else {
-                    "no verified peer this round"
+                let (reason, offline) = match &other {
+                    (Err(error), _) => (error.as_str(), false),
+                    (Ok(true), Handoff::AwaitingLan) => ("authenticated; waiting for LAN", true),
+                    _ => ("no verified peer this round", false),
                 };
+                let delay = retry.next(offline);
                 eprintln!("Lyra BLE: {reason}; retry in {}s", delay.as_secs());
                 mode = ScanMode::First;
                 if interrupted(&context.stop, delay) {
@@ -809,6 +828,30 @@ pub(in crate::lyra) fn discover(
 mod tests {
     use super::*;
     use Duration as D;
+
+    #[test]
+    fn close_failure_blocks_success_but_preserves_the_original_error() {
+        use windows::core::{Error, HRESULT};
+        let failed = || Error::new(HRESULT(0x80004005u32 as i32), "operation failed");
+        let closed = || Error::new(HRESULT(0x80070005u32 as i32), "close failed");
+        let error = after_close::<bool>(Err(failed()), Err(closed())).unwrap_err();
+        assert_eq!(error.code(), failed().code());
+        assert_eq!(
+            after_close(Ok(true), Err(closed())).unwrap_err().code(),
+            closed().code()
+        );
+        assert!(after_close(Ok(true), Ok(())).unwrap());
+    }
+
+    #[test]
+    fn discovery_diagnostic_omits_the_winrt_message() {
+        use windows::core::{Error, HRESULT};
+        let error = Error::new(HRESULT(0x80070005u32 as i32), "private device details");
+        assert_eq!(
+            discovery_error("scan")(error),
+            "discovery failed at scan (HRESULT 0x80070005)"
+        );
+    }
 
     #[test]
     fn authenticated_offline_retries_are_bounded_and_reset_on_change() {
