@@ -61,7 +61,8 @@ int primary40_ctrl_pos(uint8_t ch) {
   if (ch >= 1 && ch <= 7) return IWM_PHY_VHT_CTRL_POS_1_BELOW;
   if (ch >= 8 && ch <= 13) return IWM_PHY_VHT_CTRL_POS_1_ABOVE;
   /* 5 GHz 40 MHz pairs: (36,40), (44,48), (52,56), (60,64),
-   * (100,104), (354,112)... */
+   * (100,104), (108,112), (116,120), (124,128), (132,136), (140,144),
+   * (149,153), (157,161). Channel 165 has no 40 MHz pair. */
   static constexpr uint8_t kPairs[] = {36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157};
   for (uint8_t s : kPairs) {
     if (ch == s) return IWM_PHY_VHT_CTRL_POS_1_BELOW;
@@ -1497,6 +1498,7 @@ bool IwmDevice::nvm_read_section(uint16_t section, std::vector<uint8_t> &out) {
     std::vector<uint8_t> resp;
     if (send_cmd(IWM_NVM_ACCESS_CMD, &cmd, sizeof(cmd), true, &resp) != 0) return false;
     if (resp.size() < 8) return false;
+
     const auto *r = reinterpret_cast<const iwm_nvm_access_resp *>(resp.data());
     const uint16_t status = le16toh(r->status);
     const uint16_t rlen = le16toh(r->length);
