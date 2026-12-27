@@ -428,12 +428,13 @@ fn install(win: &Window, kind: usize) {
                 if x >= 0. && x < width && (cap_top..cap_top + 40.).contains(&y) {
                     let mac = kind != 0 && skin::mac();
                     let drag = if main {
+                        // The wordmark grows with its status words.
+                        let title = wordmark::right();
                         if mac {
-                            (124.0..190.).contains(&x) || (312.0..width - 40.).contains(&x)
+                            (title..width - 40.).contains(&x)
                         } else {
                             let gap = touch::close_gap();
-                            (70.0..136.).contains(&x)
-                                || (258.0..width - 76. - gap).contains(&x)
+                            (title..width - 76. - gap).contains(&x)
                                 || (width - 40. - gap..width - 40.).contains(&x)
                         }
                     } else if mac {

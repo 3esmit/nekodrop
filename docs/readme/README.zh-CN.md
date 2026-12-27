@@ -2,7 +2,12 @@
   <img src="../../app/assets/nekodrop.png" width="128" alt="nekodrop">
 </p>
 
-<h1 align="center">nekodrop</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../app/assets/wordmark-dark.svg">
+    <img src="../../app/assets/wordmark.svg" width="320" alt="nekodrop">
+  </picture>
+</h1>
 
 <p align="center">
   <b>用笔记本自带无线网卡在 Windows 上原生收发 AirDrop，Wi-Fi 照常上网；<br>同时打通OPPO 互传、小米互传、Google Quick Share、华为分享、LocalSend 与跨生态规则中继。</b><br>

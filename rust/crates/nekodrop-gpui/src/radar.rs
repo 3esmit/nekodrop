@@ -836,7 +836,7 @@ impl Ui {
         }
         d
     }
-    fn channels_closed(&self) -> bool {
+    pub(super) fn channels_closed(&self) -> bool {
         self.offline
             || (!self.demo
                 && !self.options.is_empty()
@@ -927,28 +927,6 @@ impl Ui {
             return Some((L::t("status.standby"), L::t("radar.standby"), SUB));
         }
         None
-    }
-    pub(super) fn status_button(&self,root:Div,height:f32,cx:&mut Context<Self>)->Div{
-        let closed=self.channels_closed();
-        let paused=!closed && self.state.airdrop_issue.is_some();
-        let ready=!closed && !paused && (self.demo || self.state.online);
-        let label=if closed{L::t("pill.off")}else if paused{L::t("pill.airPaused")}
-            else if ready{L::t("pill.ready")}
-            else if self.live.is_none(){L::t("pill.preview")}
-            else if self.state.version==0{L::t("status.starting")}else{L::t("pill.waiting")};
-        let width=(pages::measure_text(cx,&label,12.,FontWeight::NORMAL)+42.).clamp(72.,130.);
-        let opened=self.quick_popup.is_some();
-        let header_y=skin::layout().header_y(height);
-        let entry=at(if skin::mac(){190.}else{138.},header_y+6.,width,28.).shape(Part::Chip, 7.)
-            .when(opened,|d|d.bg(rgb(TINT)))
-            .hover(|s|s.bg(rgb(TINT)))
-            .child(disc(10.,14.,3.5,if paused{RED}else if ready{TEAL}else{SUB}))
-            .child(txt(20.,14.,width-37.,label,12.,SUB))
-            .child(icon(width-10.,14.,if opened{"\u{e70e}"}else{"\u{e70d}"},8.,SUB));
-        root.child(press(entry,2,cx,|s,_,_|{
-            s.recv_popup=None;
-            if s.quick_popup.take().is_none(){s.quick_popup=Some(Instant::now())}
-        }))
     }
     // RadarView.OnHostPreviewKeyDown: Esc drops an armed cancel without cancelling the transfer.
     // SendWindow.xaml:72 IsCancel makes Esc close the Send window (only once nothing is armed).

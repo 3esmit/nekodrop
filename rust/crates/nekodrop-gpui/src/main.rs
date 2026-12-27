@@ -25,6 +25,7 @@ mod touch;
 mod quick;
 mod radar;
 mod receive;
+mod wordmark;
 mod plugin_views;
 mod confirm;
 mod shop;
@@ -241,7 +242,7 @@ struct Ui {
     wlan: wireless::Form,
     links_ui:linked::Panel,
     plugin_peer:Option<(String,String,f32,f32)>,
-    recv_popup: Option<Instant>,
+    gaze: wordmark::Gaze,
     contacts: bool,
     accent: String,
     hub: usize,
@@ -313,7 +314,7 @@ impl Ui {
             wlan: Default::default(),
             links_ui:Default::default(),
             plugin_peer:None,
-            recv_popup: None,
+            gaze: Default::default(),
             contacts: false,
             accent: if demo { "teal".into() } else { String::new() },
             hub: if has("--snapshot") { 2 } else { 0 },
@@ -362,6 +363,9 @@ impl Ui {
             }
             if has("--empty") { ui.state.devices.clear(); ui.state.files.clear(); }
             ui.state.wifi = wireless::example();
+            // Pictures and films of one expression or of the open menu.
+            ui.gaze.force(args.iter().find_map(|arg| arg.strip_prefix("--mood=")).unwrap_or_default());
+            ui.quick_popup = has("--menu").then(Instant::now);
             ui.state.address = ("192.168.0.5".into(), "192.168.0.1".into());
             ui.folder = r"E:\nekodrop".into();
             ui.name = "DESKTOP-Q2D2CN4".into();
@@ -490,8 +494,8 @@ impl Ui {
         child.start = Instant::now();
         child.plugin_peer=None;
         if page!=Send{child.links_ui=Default::default();}
-        child.recv_popup = None;
-        child.quick_popup = None;
+        child.gaze = self.gaze.restarted();
+        child.quick_popup = self.quick_popup.filter(|_| self.demo);
         child.language_open = None;
         child.tab = 0;
         let (w, h) = match page {
@@ -643,16 +647,10 @@ impl Render for Ui {
         let size = w.viewport_size();
         let width = if self.page==Main{self.nav.client.unwrap_or_else(||f32::from(size.width))}else{f32::from(size.width)};
         let height = f32::from(size.height);
-        let (glyph, title): (&'static str, String) = match self.page {
-            Main => ("\u{e93c}", "nekodrop".into()),
-            History | Settings | Wifi => unreachable!(),
-            Send => ("\u{e93c}", L::t("send.title")),
-        };
         let mac=skin::mac() && matches!(self.page,Main|Settings);
         let layout=if self.page==Main{skin::layout()}else{skin::Layout::default()};
         let header_y=layout.header_y(height);
         let bottom_header=self.page==Main && layout.header==skin::HeaderPosition::Bottom;
-        let title_x=if mac{126.}else if self.page==Main{72.}else{38.};
         let root = div()
             .size_full()
             .relative()
@@ -660,36 +658,12 @@ impl Render for Ui {
             .text_color(rgb(INK))
             .font_family(ui_face())
             .children(parts::window_art(width, height))
-            .child(
-                at(
-                    0.,
-                    header_y,
-                    if self.page == Main { 66. } else { width - if mac {64.}else{42.} },
-                    39.,
-                )
-                .when(self.page == Main, |v| v.left(px(title_x-2.)))
-                .when(mac && self.page==Settings,|v|v.left(px(64.)))
-                .window_control_area(WindowControlArea::Drag),
-            )
-            .when(self.page!=Main,|d|d.child(at(0.,39.,width,1.).bg(rgb(EDGE))))
+            .when(self.page!=Main,|d|d
+                .child(at(0., 0., width - 42., 39.).window_control_area(WindowControlArea::Drag))
+                .child(at(0.,39.,width,1.).bg(rgb(EDGE)))
+                .child(radar::brand(25., 19.5))
+                .child(strong(txt(42., 20., 180., L::t("send.title"), 13., INK))))
             .when(bottom_header,|d|d.child(at(0.,header_y,width,1.).bg(rgb(EDGE))))
-            .child(if matches!(self.page, Main | Send) {
-                if self.page == Main {
-                    div()
-                } else {
-                    radar::brand(25., 19.5)
-                }
-            } else {
-                icon(title_x-16., 20., glyph, 14., INK)
-            })
-            .child(strong(txt(
-                if self.page == Send { 42. } else { title_x },
-                header_y + 20.,
-                180.,
-                title,
-                13.,
-                INK,
-            )))
             .when(!mac,|v|v.child(click(
                 at(width - 40., header_y, 40., 39.).child(icon(18., 20., "\u{e8bb}", 10., SUB)),
                 1,
@@ -715,9 +689,9 @@ impl Render for Ui {
             History | Settings | Wifi => unreachable!(),
         };
         let content = if self.page == Main {
-            let content=self.status_button(content,height,cx);
+            let content=self.title_button(content,width,height,w,cx);
             let content=self.appearance_button(content,width,height,cx);
-            self.quick_menu(self.receive_menu(content, height, w, cx), height, w, cx)
+            self.quick_menu(content, height, w, cx)
         } else {
             content
         };

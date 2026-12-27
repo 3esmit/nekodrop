@@ -95,7 +95,7 @@ Stairs are drawn outside the control and take up `step × steps` more pixels, so
 | `radarBackground` | Inside the radar card |
 | `hub.idle` / `empty` / `transferring` / `done` | Radar centre: normal, no devices, during a transfer, finished. Missing states use `idle` |
 | `avatarFrame` | Around device circles; leave the middle transparent. The canvas is 62 pixels square with the 50 pixel circle in the middle, so a 31×31 drawing is shown at exactly twice its size |
-| `brandMark` | The app mark |
+| `brandMark` | The app mark; the main window shows a picture in front of the wordmark |
 | `devices.desktop` / `laptop` / `tablet` / `phone` | Device icons |
 
 A picture is a file name such as `"assets/bg.png"`, a name in `images`, `data:image/png;base64,…`, or a drawing written in place. For more control use an object: `{ "src": "assets/bg.png", "fit": "cover", "opacity": 0.3 }`.

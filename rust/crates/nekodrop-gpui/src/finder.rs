@@ -72,7 +72,7 @@ pub fn open(parent: &Ui, cx: &mut App) {
     state.peer_glide = Default::default();
     state.scene = Default::default();
     state.plugin_peer = None;
-    state.recv_popup = None;
+    state.gaze = Default::default();
     state.quick_popup = None;
     state.mode = 2;
     let owner = parent.clone();
