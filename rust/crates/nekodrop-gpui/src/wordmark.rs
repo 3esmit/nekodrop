@@ -317,46 +317,46 @@ fn age(now: Instant, then: Instant) -> f32 {
     now.saturating_duration_since(then).as_secs_f32()
 }
 
-// The letters are plain strokes on a 860 x 202 board, so they follow the
+// The letters are plain strokes on a 861 x 206 board, so they follow the
 // theme's colours and stay sharp at every scale. No font is involved.
-const LEFT: f32 = 11.;
-const TOP: f32 = 39.;
-const STROKE: f32 = 22.;
-const WIDE: f32 = 860.;
-const TALL: f32 = 202.;
-const EYES: [f32; 2] = [377., 693.];
+const LEFT: f32 = 12.;
+const TOP: f32 = 34.;
+const STROKE: f32 = 24.;
+const WIDE: f32 = 861.;
+const TALL: f32 = 206.;
+const EYES: [f32; 2] = [368., 680.];
+/// Radius of an open eye, a little over the letters so that it looks as tall.
+const EYE: f32 = 54.;
+const RING: f32 = 10.;
 const LEVEL: f32 = 140.;
 
 #[derive(Clone, Copy)]
 enum Pen {
     To(f32, f32),
     Line(f32, f32),
-    /// An arc of radius 40: end point, long way round, clockwise.
-    Arc(f32, f32, bool, bool),
+    /// An arc: radius, end point, long way round, clockwise.
+    Arc(f32, f32, f32, bool, bool),
 }
 use Pen::{Arc, Line, To};
 #[rustfmt::skip]
-const LETTERS: [&[Pen]; 12] = [
-    // n
-    &[To(0., 100.), Line(0., 180.)],
-    &[To(0., 140.), Arc(80., 140., false, true), Line(80., 180.)],
+const LETTERS: [&[Pen]; 10] = [
+    // n. Its arch, like every bowl here, runs into the stem without a spur.
+    &[To(0., 180.), Line(0., 138.), Arc(38., 76., 138., false, true), Line(76., 180.)],
     // e
-    &[To(124., 140.), Line(202., 140.)],
-    &[To(202., 140.), Arc(188., 170.4, true, false)],
+    &[To(116., 140.), Line(196., 140.)],
+    &[To(196., 140.), Arc(40., 177.2, 173.9, true, false)],
     // k
-    &[To(242., 50.), Line(242., 180.)],
-    &[To(302., 100.), Line(242., 150.)],
-    &[To(267., 130.), Line(306., 180.)],
+    &[To(237., 46.), Line(237., 180.)],
+    &[To(237., 141.), Line(250., 141.)],
+    &[To(294., 100.), Line(250., 141.)],
+    &[To(250., 141.), Line(294., 180.)],
     // d
-    &[To(493., 100.), Arc(493., 180., false, true), Arc(493., 100., false, true)],
-    &[To(533., 50.), Line(533., 180.)],
+    &[To(525., 46.), Line(525., 140.), Arc(40., 445., 140., false, true), Arc(40., 525., 140., false, true)],
     // r
-    &[To(579., 100.), Line(579., 180.)],
-    &[To(579., 140.), Arc(623., 100.2, false, true)],
-    // p, whose stem is drawn below
-    &[To(809., 100.), Arc(809., 180., false, true), Arc(809., 100., false, true)],
+    &[To(570., 180.), Line(570., 140.), Arc(40., 612., 100.05, false, true)],
+    // p
+    &[To(757., 228.), Line(757., 140.), Arc(40., 837., 140., false, true), Arc(40., 757., 140., false, true)],
 ];
-const STEM: &[Pen] = &[To(769., 100.), Line(769., 230.)];
 
 #[derive(Clone, Copy)]
 struct Board {
@@ -385,7 +385,6 @@ impl Board {
         self.ellipse(win, x, y, STROKE / 2., STROKE / 2., c)
     }
     fn stroke(self, win: &mut Window, pens: &[Pen], c: Rgba) {
-        let radii = point(px(40. * self.k), px(40. * self.k));
         let mut path = PathBuilder::stroke(px(STROKE * self.k));
         let (mut first, mut last) = ((0., 0.), (0., 0.));
         for pen in pens {
@@ -399,7 +398,8 @@ impl Board {
                     path.line_to(self.at(x, y));
                     last = (x, y);
                 }
-                Arc(x, y, long, sweep) => {
+                Arc(r, x, y, long, sweep) => {
+                    let radii = point(px(r * self.k), px(r * self.k));
                     path.arc_to(radii, px(0.), long, sweep, self.at(x, y));
                     last = (x, y);
                 }
@@ -421,7 +421,7 @@ impl Board {
         } else {
             // A smile sits lower at its ends, so both arcs look centred.
             let y = LEVEL - bow * 0.35;
-            ((x - 41., y), (x, y + bow), (x + 41., y))
+            ((x - 43., y), (x, y + bow), (x + 43., y))
         };
         let mut path = PathBuilder::stroke(px(STROKE * self.k));
         path.move_to(self.at(from.0, from.1));
@@ -452,12 +452,12 @@ impl Board {
             let shut = 1. - open / LINE;
             return self.lid(win, x, 44. * shut * p[5], shut * p[6], i == 0, ink);
         }
-        let ry = 11. + 40. * ((open - LINE) / (1. - LINE)).min(1.);
-        let inner = ry - 9.5;
-        self.ellipse(win, x, LEVEL, 51., ry, ink);
-        self.ellipse(win, x, LEVEL, 41.5, inner, iris);
+        let ry = STROKE / 2. + (EYE - STROKE / 2.) * ((open - LINE) / (1. - LINE)).min(1.);
+        let inner = ry - RING;
+        self.ellipse(win, x, LEVEL, EYE, ry, ink);
+        self.ellipse(win, x, LEVEL, EYE - RING, inner, iris);
         // The pupil never leaves the iris, however far the eye looks.
-        let tall = (33. - p[4].abs() * 0.6).min(inner - 5.);
+        let tall = (35. - p[4].abs() * 0.6).min(inner - 5.);
         let dy = p[4].clamp(-(inner - tall).max(0.), (inner - tall).max(0.));
         self.ellipse(win, x + p[3], LEVEL + dy, p[2], tall, pupil);
     }
@@ -474,7 +474,6 @@ fn word(x: f32, y: f32, width: f32, pose: Pose, iris: u32, pupil: u32) -> Div {
             for pens in LETTERS {
                 board.stroke(win, pens, ink)
             }
-            board.stroke(win, STEM, ink);
             for i in 0..2 {
                 board.eye(win, i, &pose, ink, iris, pupil)
             }
