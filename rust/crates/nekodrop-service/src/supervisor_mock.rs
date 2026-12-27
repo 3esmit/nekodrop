@@ -1456,6 +1456,21 @@ fn failed_proxy_takeover_that_changed_owner_still_restores_vendor() {
     assert!(s.lock().rt.vendor_returned);
     assert!(!h.state().proxy);
 }
+
+#[test]
+fn stopping_an_unclaimed_failed_native_adapter_does_not_restart_it() {
+    for chip in [ChipKind::Iwx, ChipKind::Mt792x] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Off, ..Default::default() }, chip,
+        );
+        h.state().code10 = 10;
+        s.boot();
+        s.tick(t);
+        assert_eq!(s.snapshot()["radio"], "off");
+        let m = h.state();
+        assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")), "an unclaimed adapter was mutated: {:?}", m.ops);
+    }
+}
 /// AX201 SoF/HR2: 7A70 starts at 80 MHz and persists 20 MHz only if 5 GHz TX
 /// actually stalls (#478), while 7AF0 still starts at 20 MHz and explicit false stays 80 MHz.
 #[cfg_attr(test, test)]
