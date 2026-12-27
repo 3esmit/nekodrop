@@ -158,9 +158,9 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn repair_awdl_ipv6(&self) -> crate::awdl_ipv6::Ipv6 {
         crate::awdl_ipv6::repair()
     }
-    fn still_off_bus(&self, c: &CardInfo) -> bool {
+    fn still_off_bus(&self, c: &CardInfo) -> Result<bool> {
         if c.profile.chip != crate::card_catalog::ChipKind::Mt792x {
-            return true;
+            return Err("this radio has no supported recovery probe".into());
         }
         let mut cmd = std::process::Command::new(
             self.root
@@ -168,7 +168,9 @@ impl HardwareBackend for WindowsHardwareBackend {
                 .join(radio_backends::chip_exe_name(c.profile.chip)),
         );
         cmd.arg("--probe");
-        storage::run(cmd, 8).map_or(true, |s| s.contains("the card stopped answering on PCIe"))
+        storage::run(cmd, 8)
+            .map(|s| s.contains("the card stopped answering on PCIe"))
+            .map_err(|error| format!("radio recovery probe failed: {error}"))
     }
     fn initialize(&self) -> Result<()> {
         storage::secure_dir(&self.data).map_err(|e| e.to_string())?;
@@ -592,6 +594,28 @@ impl HardwareBackend for WindowsHardwareBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_recovery_probe_returns_an_error_without_touching_hardware() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut hw = WindowsHardwareBackend::new(temp.path().to_owned(), vec![]);
+        hw.root = temp.path().to_owned();
+        let profile = builtin_profiles().into_iter()
+            .find(|p| p.chip == crate::card_catalog::ChipKind::Mt792x).unwrap();
+        let card = CardInfo {
+            instance_id: "PCI\\mock".into(),
+            hardware_id: profile.hardware_id(),
+            service: profile.proxy_service.clone(),
+            inf_path: "proxy.inf".into(),
+            provider: profile.proxy_provider.clone(),
+            profile,
+            problem: 0,
+            network_interface_id: None,
+            started: true,
+        };
+        let error = hw.still_off_bus(&card).unwrap_err();
+        assert!(error.contains("radio recovery probe failed"));
+    }
 
     #[test]
     fn awdl_metric_args_format_ipv4_and_ipv6() {

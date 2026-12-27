@@ -93,7 +93,8 @@ pub trait HardwareBackend: Send + Sync {
     fn initialize(&self) -> Result<()>;
     fn background(&self, job: Box<dyn FnOnce() + Send>) -> Option<std::thread::JoinHandle<()>>;
     fn bind_pending(&self, c: &CardInfo) -> bool;
-    fn still_off_bus(&self, c: &CardInfo) -> bool;
+    /// Probe a card currently bound to our proxy; errors do not prove an off-bus fault.
+    fn still_off_bus(&self, c: &CardInfo) -> Result<bool>;
     fn known(&self) -> KnownNetworks;
     fn persist(&self, c: &ServiceConfig);
     fn find(&self, instance: Option<&str>) -> Option<CardInfo>;
@@ -831,14 +832,33 @@ impl Supervisor {
                 return Ok(());
             }
         }
-        let off_bus = self.hw.still_off_bus(c);
+        let current = self.hw.find(Some(&c.instance_id))
+            .filter(|d| d.instance_id.eq_ignore_ascii_case(&c.instance_id));
+        let status = match current {
+            Some(d) if card::vendor_driver_started(Some(&d), &c.instance_id, &d.inf_path)
+                && crate::card_catalog::is_vendor_provider_match(&d.profile, &d.provider) =>
+            {
+                // A healthy native driver proves recovery without opening regproxy.
+                Ok(false)
+            }
+            Some(d) if card::bound_to_our_proxy(&d) => self.hw.still_off_bus(&d),
+            // There is no safe proxy probe for a missing or unhealthy native device.
+            _ => Ok(true),
+        };
         let mut s = self.lock();
         if s.rt.epoch != epoch {
             return Err("Wi-Fi operation was superseded".into());
         }
-        if off_bus {
-            s.rt.hold = true;
-            return Err(OFF_BUS_DETAIL.into());
+        match status {
+            Ok(false) => {}
+            Ok(true) => {
+                s.rt.hold = true;
+                return Err(OFF_BUS_DETAIL.into());
+            }
+            Err(error) => {
+                s.rt.hold = true;
+                return Err(format!("could not verify Wi-Fi recovery; takeover remains paused: {error}"));
+            }
         }
         s.config.card_off_bus = false;
         s.rt.hold = false;
