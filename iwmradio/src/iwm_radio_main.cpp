@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
@@ -27,12 +28,18 @@
 #include "iwm.h"
 #include "wifi_sta.h"
 #include "pipe_server.h"
+#include "wifi_scan_policy.h"
 #include "plat.h"
 #include "radio_link.h"
 
 namespace {
 
 std::atomic<bool> g_stop{false};
+
+/* "scan"/"scan-bg" lines from the service: handed to the device thread. */
+std::mutex g_scan_mu;
+bool g_scan_wanted = false;
+std::vector<uint8_t> g_scan_ssid;
 
 BOOL WINAPI ctrl_handler(DWORD) {
   g_stop.store(true);
@@ -69,6 +76,27 @@ void read_service_stdin() {
         g_stop.store(true);
         return;
       }
+      if (line.rfind("scan", 0) == 0) {
+        /* "scan", "scan-bg" or "scan <SSID in hex>" (directed scan for hidden networks) */
+        std::vector<uint8_t> ssid;
+        if (line.size() > 4 && line[4] == ' ') {
+          const auto hexv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+          };
+          for (size_t i = 5; i + 1 < line.size() && ssid.size() < 32; i += 2) {
+            const int hi = hexv(line[i]), lo = hexv(line[i + 1]);
+            if (hi < 0 || lo < 0) break;
+            ssid.push_back(static_cast<uint8_t>((hi << 4) | lo));
+          }
+        }
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        g_scan_ssid = std::move(ssid);
+        g_scan_wanted = true;
+        continue;
+      }
     }
   }
   if (!pending.empty() && pending.back() == '\r') pending.pop_back();
@@ -78,6 +106,51 @@ void read_service_stdin() {
 void log_line(const std::string &s) {
   std::printf("radio: %s\n", s.c_str());
   std::fflush(stdout);
+}
+
+/* Networks heard in beacons and probe responses, for the client's Wi-Fi list. */
+struct BssSeen {
+  std::string ssid;
+  uint8_t channel = 0;
+  int8_t dbm = -127;
+  std::string security; /* open, wep, wpa2-psk, wpa3-sae, wpa2/3-psk, owe, 802.1x */
+  uint64_t seen_ms = 0;
+};
+
+std::string bss_security(const uint8_t *ies, size_t len, uint16_t capability) {
+  bool psk = false, sae = false, dot1x = false, rsn = false, owe = false;
+  for (size_t i = 0; i + 2 <= len;) {
+    const uint8_t id = ies[i], n = ies[i + 1];
+    if (i + 2 + n > len) break;
+    if (id == 48 && n >= 8) {
+      rsn = true;
+      const uint8_t *r = ies + i + 2;
+      size_t o = 2 + 4;
+      const unsigned pc = r[o] | r[o + 1] << 8;
+      o += 2 + 4u * pc;
+      if (o + 2 <= n) {
+        const unsigned ac = r[o] | r[o + 1] << 8;
+        o += 2;
+        for (unsigned k = 0; k < ac && o + 4 <= n; k++, o += 4) {
+          if (r[o] != 0x00 || r[o + 1] != 0x0f || r[o + 2] != 0xac) continue;
+          if (r[o + 3] == 2 || r[o + 3] == 6) psk = true;
+          else if (r[o + 3] == 8) sae = true;
+          else if (r[o + 3] == 18) owe = true;
+          else if (r[o + 3] == 1 || r[o + 3] == 5) dot1x = true;
+        }
+      }
+    }
+    i += 2 + n;
+  }
+  if (rsn) {
+    if (psk && sae) return "wpa2/3-psk";
+    if (sae) return "wpa3-sae";
+    if (psk) return "wpa2-psk";
+    if (dot1x) return "802.1x";
+    if (owe) return "owe";
+    return "rsn";
+  }
+  return (capability & 0x0010) ? "wep" : "open";
 }
 
 std::filesystem::path exe_dir() {
@@ -590,6 +663,11 @@ int main(int argc, char **argv) {
   auto last_recovery = std::chrono::steady_clock::now();
   auto last_stat = std::chrono::steady_clock::now();
 
+  /* Wi-Fi list: firmware UMAC scan driven by the service's "scan" stdin lines. */
+  std::map<std::string, BssSeen> bss_seen;
+  bool scan_started = false;
+  uint64_t scan_started_ms = 0;
+
   while (!stopping()) {
     local_q.clear();
     {
@@ -721,6 +799,34 @@ int main(int argc, char **argv) {
     const int n = dev.poll([&](const IwmRxFrame &f) {
       rx_total++;
       if (f.len < 24) return;
+      /* Beacons / probe responses heard on any channel (including the firmware
+       * scan's off-channel dwells) feed the Wi-Fi list the service asks for. */
+      if (f.len >= 36 && (f.data[0] == 0x80 || f.data[0] == 0x50)) {
+        char key[18];
+        std::snprintf(key, sizeof(key), "%02x:%02x:%02x:%02x:%02x:%02x", f.data[16], f.data[17],
+                      f.data[18], f.data[19], f.data[20], f.data[21]);
+        if (!bss_seen.count(key) && bss_seen.size() >= 256) {
+          auto oldest = bss_seen.begin();
+          for (auto it = bss_seen.begin(); it != bss_seen.end(); ++it)
+            if (it->second.seen_ms < oldest->second.seen_ms) oldest = it;
+          bss_seen.erase(oldest);
+        }
+        BssSeen &b = bss_seen[key];
+        const uint8_t *ies = f.data + 36;
+        const size_t ies_len = f.len - 36;
+        uint8_t ch = f.channel;
+        for (size_t i = 0; i + 2 <= ies_len;) {
+          const uint8_t id = ies[i], n = ies[i + 1];
+          if (i + 2 + n > ies_len) break;
+          if (id == 0) wifi_scan::note_ssid(b.ssid, ies + i + 2, n);
+          else if ((id == 3 || id == 61) && n >= 1 && ies[i + 2]) ch = ies[i + 2];
+          i += 2 + n;
+        }
+        b.channel = ch;
+        b.dbm = f.rssi_dbm;
+        b.security = bss_security(ies, ies_len, static_cast<uint16_t>(f.data[34] | (f.data[35] << 8)));
+        b.seen_ms = GetTickCount64();
+      }
       if (sta) {
         RxFrame rf{};
         rf.data = f.data;
@@ -917,6 +1023,56 @@ int main(int argc, char **argv) {
     }
     if (any_rx) pipe.flush_send();
     dev.sta_service();
+
+    /* Firmware UMAC scan: answer the service's "scan" with bss + scan-done lines.
+     * Runs outside dev.poll() because the scan commands are synchronous. */
+    {
+      const uint64_t t_ms = GetTickCount64();
+      if (scan_started) {
+        const bool notified = dev.take_scan_complete();
+        const bool running = dev.scan_running();
+        const bool timed_out = t_ms - scan_started_ms > 15000;
+        if (notified || (!running && t_ms - scan_started_ms > 300) || timed_out) {
+          if (timed_out && running) dev.scan_abort();
+          scan_started = false;
+          unsigned n = 0;
+          for (const auto &[bssid, b] : bss_seen) {
+            if (t_ms - b.seen_ms > 120000 || b.ssid.empty()) continue;
+            std::string hex;
+            char h[3];
+            for (unsigned char c : b.ssid) {
+              std::snprintf(h, sizeof(h), "%02x", c);
+              hex += h;
+            }
+            log_line("event: bss " + bssid + " " + std::to_string(b.channel) + " " +
+                     std::to_string(int(b.dbm)) + " " + b.security + " " + hex);
+            n++;
+          }
+          log_line("event: scan-done " + std::to_string(n));
+        }
+      }
+      if (!scan_started) {
+        bool want = false;
+        std::vector<uint8_t> want_ssid;
+        {
+          std::lock_guard<std::mutex> lk(g_scan_mu);
+          if (g_scan_wanted) {
+            want = true;
+            want_ssid = std::move(g_scan_ssid);
+            g_scan_wanted = false;
+          }
+        }
+        if (want) {
+          if (dev.umac_scan(want_ssid.data(), want_ssid.size())) {
+            scan_started = true;
+            scan_started_ms = GetTickCount64();
+            log_line("event: scan-started");
+          } else {
+            log_line("event: scan-done 0");
+          }
+        }
+      }
+    }
 
     /* Process queued RX Block Ack ADDBA / DELBA actions OUTSIDE dev.poll() so
      * synchronous firmware commands (ADD_STA, MAC_CONTEXT_CMD) never re-enter poll_once(). */
