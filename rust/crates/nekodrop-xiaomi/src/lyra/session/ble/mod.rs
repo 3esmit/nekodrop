@@ -287,10 +287,13 @@ const SERVICES: [GUID; 2] = [
 const WRITE: GUID = GUID::from_u128(0x00000001_09da_4bed_9652_f507366fcfc5);
 const NOTIFY: GUID = GUID::from_u128(0x00000002_09da_4bed_9652_f507366fcfc5);
 
-fn read_cccd(ch: &GattCharacteristic) -> windows::core::Result<Option<Cccd>> {
-    let state = ch
-        .ReadClientCharacteristicConfigurationDescriptorAsync()?
-        .get()?;
+fn read_cccd(
+    ch: &GattCharacteristic,
+    stop: &watch::Receiver<bool>,
+) -> windows::core::Result<Option<Cccd>> {
+    let state = setup(stop, async {
+        gatt(ch.ReadClientCharacteristicConfigurationDescriptorAsync()?).await
+    })?;
     let status = state.Status()?;
     if status != GattCommunicationStatus::Success {
         let code = state.ProtocolError().and_then(|v| v.Value()).ok();
@@ -308,11 +311,28 @@ fn read_cccd(ch: &GattCharacteristic) -> windows::core::Result<Option<Cccd>> {
         .map(Some)
 }
 
+// Run on the WinRT discovery thread. Start each read lazily so a pending
+// quit also prevents the next enumeration from starting. Restoration after
+// a write has its own shutdown budget and must never use this helper.
+fn setup<T>(
+    stop: &watch::Receiver<bool>,
+    work: impl std::future::Future<Output = windows::core::Result<T>>,
+) -> windows::core::Result<T> {
+    let mut stop = stop.clone();
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|quit| *quit) => Err(windows::core::Error::empty()),
+            result = work => result,
+        }
+    })
+}
+
 // windows 0.58 operations are not Futures. Leaving a select branch must
 // cancel an outstanding operation rather than block the discovery thread.
 async fn gatt<T: windows::core::RuntimeType + 'static>(
     operation: windows::Foundation::IAsyncOperation<T>,
-) -> super::Result<T> {
+) -> windows::core::Result<T> {
     use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation};
     struct Pending<T: windows::core::RuntimeType + 'static>(IAsyncOperation<T>);
     impl<T: windows::core::RuntimeType + 'static> Drop for Pending<T> {
@@ -326,8 +346,8 @@ async fn gatt<T: windows::core::RuntimeType + 'static>(
         let _ = tx.try_send(());
         Ok(())
     }))?;
-    rx.recv().await.ok_or("GATT completion lost")?;
-    Ok(op.0.GetResults()?)
+    rx.recv().await.ok_or_else(windows::core::Error::empty)?;
+    op.0.GetResults()
 }
 
 async fn set_cccd(ch: &GattCharacteristic, value: Cccd) -> super::Result<()> {
@@ -415,13 +435,17 @@ fn initial_cccd(
     Ok(None)
 }
 
-fn unique_cccd(ch: &GattCharacteristic) -> windows::core::Result<bool> {
-    let found = ch
-        .GetDescriptorsForUuidWithCacheModeAsync(
+fn unique_cccd(
+    ch: &GattCharacteristic,
+    stop: &watch::Receiver<bool>,
+) -> windows::core::Result<bool> {
+    let found = setup(stop, async {
+        gatt(ch.GetDescriptorsForUuidWithCacheModeAsync(
             GUID::from_u128(0x00002902_0000_1000_8000_00805f9b34fb),
             BluetoothCacheMode::Uncached,
-        )?
-        .get()?;
+        )?)
+        .await
+    })?;
     Ok(found.Status()? == GattCommunicationStatus::Success && found.Descriptors()?.Size()? == 1)
 }
 
@@ -445,8 +469,8 @@ fn check_notify(
     // Resolve 0x2902 explicitly before the first dedicated read. Discovery
     // is not proof of state; still require None, Notify, then None.
     match initial_cccd(
-        || unique_cccd(ch),
-        || read_cccd(ch),
+        || unique_cccd(ch, &context.stop),
+        || read_cccd(ch, &context.stop),
         |wait| interrupted(&context.stop, wait),
     )? {
         Some(Cccd::None) => {}
@@ -534,17 +558,22 @@ fn inspect(
     account: Account,
 ) -> windows::core::Result<bool> {
     for id in &SERVICES {
-        let result = device
-            .GetGattServicesForUuidWithCacheModeAsync(*id, BluetoothCacheMode::Uncached)?
-            .get()?;
+        let result = setup(&context.stop, async {
+            gatt(
+                device
+                    .GetGattServicesForUuidWithCacheModeAsync(*id, BluetoothCacheMode::Uncached)?,
+            )
+            .await
+        })?;
         let status = result.Status()?;
         if status != GattCommunicationStatus::Success {
             continue;
         }
         for service in result.Services()? {
-            let chars = service
-                .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?
-                .get()?;
+            let chars = setup(&context.stop, async {
+                gatt(service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?)
+                    .await
+            })?;
             let status = chars.Status()?;
             let mut writer = None;
             let mut command = false;
@@ -632,8 +661,10 @@ fn attempt(context: &mut Context, account: Account, mode: ScanMode) -> windows::
     let Some((addr, kind)) = candidate.unique() else {
         return Ok(false);
     };
-    let device =
-        BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, kind)?.get()?;
+    let device = setup(&context.stop, async {
+        gatt(BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, kind)?)
+            .await
+    })?;
     let result = inspect(&device, context, account);
     device.Close()?;
     result
@@ -881,6 +912,29 @@ mod tests {
             D::from_secs(1)
         );
         assert!(!w.ready(SCAN_LIMIT + D::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn quit_cancels_pending_setup_and_skips_the_next_read() {
+        let (tx, stop) = watch::channel(false);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (reply, pending) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            assert_eq!(setup(&stop, async { Ok(42) }).unwrap(), 42);
+            let result = setup(&stop, async {
+                started.send(()).unwrap();
+                pending.await.map_err(|_| windows::core::Error::empty())
+            });
+            assert!(result.is_err());
+            assert!(setup::<()>(&stop, async { panic!("started after quit") }).is_err());
+        });
+        ready.await.unwrap();
+        tx.send(true).unwrap();
+        tokio::time::timeout(D::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.is_closed());
     }
 
     #[test]

@@ -52,7 +52,8 @@ initial ATT 0x02 triggers up to two read-only retries with fresh descriptor
 discovery, after 150 ms and then 350 ms. If the descriptor remains unreadable
 or is already enabled, the worker skips the attempt. After the BLE exchange,
 the worker disables notifications and verifies the readback before starting
-LAN authentication. A quit request interrupts the exchange, not the cleanup.
+LAN authentication. A quit request cancels pending device and service
+discovery, descriptor reads or the BLE exchange, but still allows cleanup.
 If cleanup cannot be confirmed, the worker discards the result. BLE and the
 selected LAN must authenticate the same device certificate before the worker
 publishes a BLE peer. BLE and mDNS share one entry per IP and port. If mDNS
@@ -113,7 +114,8 @@ Windows 同账号模式下，登录小米账号后，Lyra 会同时使用 mDNS �
 订阅前读取 CCCD 遇到 ATT 0x02 时，依次等待 150 和 350 毫秒，
 每次重新枚举并只读重试。仍不可读或已被订阅时跳过本轮；开启和取消
 通知后都要回读确认。BLE 交换结束后先恢复并回读 CCCD，再开始 LAN 认证。
-退出请求会中断握手，但仍会尝试清理；若无法确认恢复，本轮结果作废。
+退出时可取消设备连接、服务枚举、订阅前的描述符读取或握手。已开始订阅时仍会尝试清理；
+若无法确认恢复，本轮结果作废。
 BLE 和 LAN 的设备证书一致且清理成功后，才会发布 BLE 设备。
 相同 IP 和端口共用一个条目。如果 mDNS 先启动了接收任务，程序会核对该连接已认证的
 设备证书与 BLE 验证结果，匹配后直接在原连接上维护状态。电脑端“所有人”模式不启用此 BLE 流程。
