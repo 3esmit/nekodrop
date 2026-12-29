@@ -469,6 +469,7 @@ impl PluginInstaller {
                 fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
             }
             let mut out = File::create(&dest).map_err(|e| format!("create extracted file: {e}"))?;
+            // zip 9 stops with an error when an entry unpacks to more than it declares.
             io::copy(&mut entry, &mut out).map_err(|e| format!("extract write: {e}"))?;
         }
 
@@ -669,6 +670,30 @@ mod tests {
         std::io::Write::write_all(&mut zip, b"MZ-test").unwrap();
         zip.finish().unwrap();
         PluginInstaller::file_sha256(path).unwrap()
+    }
+
+    #[test]
+    fn extract_zip_stops_when_an_entry_is_larger_than_it_declares() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("bad.nekoplugin");
+        let real = 1024 * 1024usize;
+        let mut zip = ZipWriter::new(File::create(&package).unwrap());
+        zip.start_file("plugin.exe", SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, &vec![0u8; real]).unwrap();
+        zip.finish().unwrap();
+        // Declare 10 bytes in both headers. The data still unpacks to 1 MiB.
+        let mut bytes = fs::read(&package).unwrap();
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for at in [22, central + 24] {
+            assert_eq!(bytes[at..at + 4], (real as u32).to_le_bytes());
+            bytes[at..at + 4].copy_from_slice(&10u32.to_le_bytes());
+        }
+        fs::write(&package, bytes).unwrap();
+
+        let target = tmp.path().join("out");
+        let result = PluginInstaller::extract_zip(&package, &target, &|_| true);
+        let written = fs::metadata(target.join("plugin.exe")).map_or(0, |m| m.len());
+        assert!(result.is_err() && written <= 10, "{result:?}, wrote {written} bytes");
     }
 
     #[test]
