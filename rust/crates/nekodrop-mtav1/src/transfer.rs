@@ -1695,7 +1695,10 @@ fn extract_zip_to_folder(
                 "archive exceeds maximum unpacked size ({max_total_bytes} bytes)"
             ));
         }
-        let clean_name = strip_mtav1_index_prefix(entry.name())?;
+        let clean_name = {
+            let name = entry.name().map_err(|e| format!("ZIP entry {idx} name: {e}"))?;
+            strip_mtav1_index_prefix(&name)?
+        };
         let mut atomic = AtomicTempFile::new(save_folder, entry.size(), false)
             .map_err(|e| format!("stage {}: {e}", clean_name))?;
         loop {
@@ -1831,7 +1834,7 @@ mod tests {
 
         prep.file.seek(SeekFrom::Start(0)).unwrap();
         let mut archive = zip::ZipArchive::new(prep.file).unwrap();
-        assert_eq!(archive.by_index(0).unwrap().name(), "0/hello.txt");
+        assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "0/hello.txt");
     }
 
     #[test]
@@ -2277,7 +2280,7 @@ mod tests {
         prep.file.seek(SeekFrom::Start(0)).unwrap();
         let mut archive = zip::ZipArchive::new(prep.file).unwrap();
         let mut entry = archive.by_index(0).unwrap();
-        assert_eq!(entry.name(), "0/sharedText.txt");
+        assert_eq!(entry.name().unwrap(), "0/sharedText.txt");
         let mut content = String::new();
         entry.read_to_string(&mut content).unwrap();
         assert_eq!(content, url);

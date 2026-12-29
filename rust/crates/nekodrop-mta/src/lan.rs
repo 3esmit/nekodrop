@@ -289,12 +289,16 @@ fn unpack_entries(
         if entry.is_symlink() {
             return Err("unexpected ZIP entry".into());
         }
-        let path = entry.enclosed_name().ok_or("invalid ZIP path")?;
-        let name = path
-            .file_name()
-            .ok_or("invalid ZIP name")?
-            .to_string_lossy()
-            .into_owned();
+        // Not enclosed_name(): since zip 9 it refuses names that Windows forbids,
+        // such as "12:30.png". Only the last part is used, and commit() cleans it.
+        let path = entry.name()?.replace('\\', "/");
+        if path.contains('\0') || path.split('/').any(|part| part == "..") {
+            return Err("invalid ZIP path".into());
+        }
+        let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+        if name.is_empty() {
+            return Err("invalid ZIP name".into());
+        }
         let len = entry.size();
         remaining = remaining.checked_sub(len).ok_or("unexpected ZIP size")?;
         if allow_olive && is_olive_archive(&name) {

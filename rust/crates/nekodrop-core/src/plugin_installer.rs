@@ -439,29 +439,27 @@ impl PluginInstaller {
             if total_unpacked > Self::MAX_PACKAGE_BYTES * 4 {
                 return Err("the package unpacks too large".to_string());
             }
-            let raw_name = entry.name().replace('/', "\\");
+            let name = entry.name().map_err(|e| format!("zip entry name: {e}"))?;
+            let raw_name = name.replace('/', "\\");
             if raw_name.is_empty()
                 || raw_name.starts_with('\\')
                 || raw_name.contains(':')
                 || raw_name.split('\\').any(|seg| seg == "..")
             {
-                return Err(format!(
-                    "the package has a path outside its folder: {}",
-                    entry.name()
-                ));
+                return Err(format!("the package has a path outside its folder: {name}"));
             }
             let top = raw_name.split('\\').next().unwrap_or("");
             if !allow_top(top) {
-                return Err(format!(
-                    "the package has a file it may not have: {}",
-                    entry.name()
-                ));
+                return Err(format!("the package has a file it may not have: {name}"));
             }
         }
 
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| format!("zip entry error: {e}"))?;
-            let rel = entry.name().replace('\\', "/");
+            let rel = entry
+                .name()
+                .map_err(|e| format!("zip entry name: {e}"))?
+                .replace('\\', "/");
             let dest = target.join(&rel);
             if entry.is_dir() || rel.ends_with('/') {
                 fs::create_dir_all(&dest).map_err(|e| format!("mkdir: {e}"))?;
