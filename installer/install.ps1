@@ -273,6 +273,47 @@ function Test-SupportedWifiCard($dev) {
           -not (Test-UnportedBe211 $dev.InstanceId $dev.FriendlyName))
 }
 
+# Windows on ARM64 runs x64 programs under emulation (the client and engine
+# start), but the AirDrop radio cannot run there: its register proxy is a UMDF
+# driver, and a driver must be native (the package carries only the x64 binary
+# and an NTamd64 INF; the ARM64 code integrity policy also refuses the locally
+# signed catalog). Such a PC gets the LAN-share-only install a PC with no
+# supported card already gets: Windows keeps the Wi-Fi card and the sharing
+# protocols that use the normal network stay available.
+function Test-Arm64Arch([string[]]$Architectures, [int[]]$ProcessorArchitectures = @()) {
+  foreach ($a in $Architectures) {
+    if ("$a" -match '^ARM64$') { return $true }
+  }
+  foreach ($code in $ProcessorArchitectures) {
+    # Win32_Processor.Architecture: 12 = ARM64 (9 = x64, 5 = 32-bit ARM).
+    if ($code -eq 12) { return $true }
+  }
+  return $false
+}
+function Test-Arm64Host {
+  # An x64-emulated process on ARM64 is told PROCESSOR_ARCHITECTURE=AMD64 (and
+  # has no PROCESSOR_ARCHITEW6432); an x86 one reports ARM64 there. The
+  # machine's own value under Session Manager is right in every process; if
+  # that lookup fails, warn and fall back to Win32_Processor.Architecture.
+  $machine = $null
+  $procArch = @()
+  try {
+    $machine = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+  } catch {
+    Write-Warning "Could not read machine PROCESSOR_ARCHITECTURE from registry: $($_.Exception.Message); falling back to Win32_Processor"
+  }
+  if (-not "$machine".Trim()) {
+    try {
+      $procArch = @(Get-CimInstance Win32_Processor -ErrorAction Stop |
+                    Where-Object { $null -ne $_.Architecture } |
+                    ForEach-Object { [int]$_.Architecture })
+    } catch {
+      Write-Warning "Could not query Win32_Processor.Architecture: $($_.Exception.Message)"
+    }
+  }
+  return (Test-Arm64Arch @($env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432, $machine) $procArch)
+}
+
 # Decide from the complete PnP snapshot. Unknown hardware is never handed
 # to an AWDL backend, even if its friendly name matches a supported card.
 function Get-RadioPlan($Devices) {
@@ -431,6 +472,24 @@ function Resolve-NekoModules([string]$Spec) {
 function Get-LanShareModules([string]$Spec, [bool]$Fresh) {
   if ($Fresh) { $Spec = 'localsend,quickshare,huaweishare,xiaomi,mta,mtav1,radar' }
   return (Resolve-NekoModules $Spec).Chosen
+}
+
+# True on a brand-new LAN-only install, or on ARM64 when recovering from an
+# earlier pre-fix install that aborted at the x64 driver step before creating
+# either the service or lan-share-only and left a default view-only modules.json
+# behind (e.g. ["radar"]). Upgrades of existing installs keep their choices.
+function Test-FreshLanModules([string]$Dir, [bool]$LanOnly, [bool]$HasService, [bool]$Arm64 = $false) {
+  if (-not $LanOnly) { return $false }
+  $modFile = Join-Path $Dir 'modules.json'
+  $exeFile = Join-Path $Dir 'nekodrop.exe'
+  if (!(Test-Path -LiteralPath $modFile) -and !(Test-Path -LiteralPath $exeFile)) { return $true }
+  if (-not $Arm64 -or $HasService -or (Test-Path -LiteralPath (Join-Path $Dir 'lan-share-only'))) { return $false }
+  if (!(Test-Path -LiteralPath $modFile)) { return $false }
+  try {
+    $list = @((Get-Content -LiteralPath $modFile -Raw | ConvertFrom-Json).modules | Where-Object { $_ })
+    $transports = @($list | Where-Object { $_ -in 'quickshare', 'huaweishare', 'xiaomi', 'localsend', 'mta', 'mtav1' })
+    return ($transports.Count -eq 0)
+  } catch { return $false }
 }
 
 function Get-NekoPayloadFiles([string]$Root) {
@@ -1153,6 +1212,34 @@ if ($SelfTest) {
     if (-not (Get-RadioPlan @($candidate)).LanOnly) { $fail += "unsafe radio match: $($candidate.InstanceId)" }
   }
   if (-not (Get-RadioPlan @()).LanOnly) { $fail += 'no wireless device: expected LAN mode' }
+  # An ARM64 PC is LAN-share-only whatever card it has; x64 hosts keep AirDrop.
+  # PROCESSOR_ARCHITECTURE reads AMD64 in an x64-emulated process on ARM64 and
+  # PROCESSOR_ARCHITEW6432 is empty there, so machine arch and CIM fallback 12
+  # must be recognised; 32-bit ARM (5 / 'ARM') does not claim ARM64.
+  if (-not (Test-Arm64Arch @('ARM64')) -or -not (Test-Arm64Arch @('x86', 'ARM64')) -or
+      -not (Test-Arm64Arch @('AMD64', '') @(12)) -or
+      (Test-Arm64Arch @('ARM') @(5)) -or (Test-Arm64Arch @('AMD64') @(9)) -or
+      (Test-Arm64Arch @('AMD64', 'x86')) -or (Test-Arm64Arch @())) {
+    $fail += 'ARM64 host detection'
+  }
+  $lanTmp = Join-Path $env:TEMP ('nekodrop-lan-selftest-' + [guid]::NewGuid().ToString('N'))
+  try {
+    New-Item -ItemType Directory -Path $lanTmp -Force | Out-Null
+    if (-not (Test-FreshLanModules $lanTmp $true $false)) { $fail += 'fresh LAN dir not detected' }
+    if (Test-FreshLanModules $lanTmp $false $false) { $fail += 'non-LAN dir treated as fresh LAN' }
+    [IO.File]::WriteAllText((Join-Path $lanTmp 'nekodrop.exe'), '', (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText((Join-Path $lanTmp 'modules.json'), '{"modules":["radar"]}', (New-Object Text.UTF8Encoding $false))
+    if (Test-FreshLanModules $lanTmp $true $false $false) { $fail += 'x64 install without marker overwrote modules' }
+    if (-not (Test-FreshLanModules $lanTmp $true $false $true)) { $fail += 'ARM64 incomplete first install did not get LAN transports' }
+    if (Test-FreshLanModules $lanTmp $true $true $true) { $fail += 'install with existing service overwrote modules' }
+    [IO.File]::WriteAllText((Join-Path $lanTmp 'lan-share-only'), 'ok', (New-Object Text.UTF8Encoding $false))
+    if (Test-FreshLanModules $lanTmp $true $false $true) { $fail += 'existing LAN-only install overwrote deliberate removals' }
+    Remove-Item -LiteralPath (Join-Path $lanTmp 'lan-share-only') -Force
+    [IO.File]::WriteAllText((Join-Path $lanTmp 'modules.json'), '{"modules":["localsend","radar"]}', (New-Object Text.UTF8Encoding $false))
+    if (Test-FreshLanModules $lanTmp $true $false $true) { $fail += 'install with existing transport overwrote modules' }
+  } finally {
+    Remove-Item -LiteralPath $lanTmp -Recurse -Force -ErrorAction SilentlyContinue
+  }
   $mixed = Get-RadioPlan @($unknown, $ax, $ac3165)
   if ($mixed.LanOnly -or $mixed.Cards.Count -ne 1 -or $mixed.Cards[0].InstanceId -ne $ax.InstanceId) { $fail += 'mixed adapter selection' }
   $wcn7850 = Dev 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01' 'Qualcomm FastConnect 7800 Wi-Fi 7 High Band Simultaneous (HBS) Network Adapter'
@@ -1335,9 +1422,14 @@ function Step($what, [scriptblock]$do) {
 $pnpAll = @(Get-PnpDevice -PresentOnly -ErrorAction Stop)
 $plan = Get-RadioPlan $pnpAll
 $supportedCards = $plan.Cards
-$lanShareOnly = $plan.LanOnly
+$arm64 = Test-Arm64Host
+$lanShareOnly = $plan.LanOnly -or $arm64
 if ($lanShareOnly) {
-  'No supported AirDrop adapter. Keeping Windows networking; other sharing protocols remain available.'
+  if ($arm64) {
+    'Windows on ARM64: the AirDrop radio is x64-only and cannot run here. Keeping Windows networking; LAN sharing protocols remain available.'
+  } else {
+    'No supported AirDrop adapter. Keeping Windows networking; other sharing protocols remain available.'
+  }
 }
 
 # Verify in staging before stopping the installed service or replacing any binary.
@@ -1409,7 +1501,8 @@ Step 'stop an earlier service' {
 }
 $freshLan = $false
 if ("$Modules".Trim() -eq 'auto') {
-  $freshLan = $lanShareOnly -and !(Test-Path -LiteralPath (Join-Path $Target 'modules.json')) -and !(Test-Path -LiteralPath (Join-Path $Target 'nekodrop.exe'))
+  $hasExistingSvc = [bool](Get-Service $Service -ErrorAction SilentlyContinue)
+  $freshLan = Test-FreshLanModules $Target $lanShareOnly $hasExistingSvc $arm64
   $auto = Get-AutoModules $Target
   $Modules = $auto.Spec
   if ($freshLan) { '  modules: new Windows networking install' } else { "  modules: $($auto.Why)" }
@@ -1528,6 +1621,43 @@ Step "copy to $Target" {
 if ($lanShareOnly) {
   'Driver'
   '  skipped: Windows retains the adapter. No AirDrop driver or driver certificate is installed.'
+  Step 'clean up any leftover AirDrop driver package and signing certificate' {
+    $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+    $staleProxyInfs = @()
+    $store = $null
+    try { $store = [xml](& $pnputil /enum-drivers /format xml 2>$null | Out-String) } catch { }
+    if ($store -and $store.PnpUtil -and $store.PnpUtil.Driver) {
+      $staleProxyInfs = @($store.PnpUtil.Driver |
+        Where-Object { $_.OriginalName -eq 'winawdl_regproxy.inf' -and $_.ProviderName -eq 'winairdrop project' } |
+        ForEach-Object { $_.DriverName })
+    } else {
+      $staleProxyInfs = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'INF') -Filter 'oem*.inf' -File -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Where-Object { $t = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+                       $t -match '(?i)winawdl_regproxy' -and $t -match '(?i)winairdrop project' } |
+        ForEach-Object { $_.Name })
+    }
+    foreach ($oldInf in $staleProxyInfs) {
+      try {
+        & $pnputil /delete-driver $oldInf /uninstall /force | Out-Null
+        if ($LASTEXITCODE -eq 0) { "    removed leftover AirDrop driver package $oldInf" }
+        else { Write-Warning "pnputil /delete-driver $oldInf exited $LASTEXITCODE" }
+      } catch {
+        Write-Warning "Could not remove leftover AirDrop driver package ${oldInf}: $($_.Exception.Message)"
+      }
+    }
+    foreach ($storeName in 'Root', 'TrustedPublisher') {
+      try {
+        $certs = @(Get-ChildItem "Cert:\LocalMachine\$storeName" -ErrorAction Stop | Where-Object { $_.Subject -eq $CertSubject })
+        foreach ($c in $certs) {
+          Remove-Item -LiteralPath $c.PSPath -ErrorAction Stop
+          "    removed leftover driver certificate from LocalMachine\$storeName ($($c.Thumbprint))"
+        }
+      } catch {
+        Write-Warning "Could not clean up leftover driver certificate in LocalMachine\${storeName}: $($_.Exception.Message)"
+      }
+    }
+  }
 } else {
 'Driver'
 # Upgrades just removed the legacy executable. Point an existing service at
@@ -1685,6 +1815,17 @@ Step 'add the driver packages to the store (binds nothing)' {
 'Network'
 if ($lanShareOnly) {
   '  TAP adapter skipped: LAN share protocols use the existing Windows network interface.'
+  $tapMarker = Join-Path $env:ProgramData 'nekodrop\installer-created-tap.guid'
+  if (Test-Path -LiteralPath $tapMarker -PathType Leaf) {
+    Step 'remove previously created nekodrop TAP adapter' {
+      try {
+        & "$Source\setup-tap.ps1" -Uninstall | Out-Host
+        Remove-Item -LiteralPath $tapMarker -Force -ErrorAction SilentlyContinue
+      } catch {
+        Write-Warning "Could not remove previously created nekodrop TAP adapter: $($_.Exception.Message)"
+      }
+    }
+  }
 } else {
   Step "nekodrop's own TAP adapter (DHCP) for Wi-Fi beside AirDrop" {
     try { & "$Source\setup-tap.ps1" -TapSetup "$Source\tap-windows.exe" | Out-Host }
