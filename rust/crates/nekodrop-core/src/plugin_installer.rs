@@ -674,6 +674,34 @@ mod tests {
     }
 
     #[test]
+    fn extract_zip_refuses_paths_outside_the_folder() {
+        for name in [
+            "../evil.txt",
+            "a/../../evil.txt",
+            "..\\evil.txt",
+            "/evil.txt",
+            "\\evil.txt",
+            "C:\\evil.txt",
+            "plugin.exe:stream",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let package = tmp.path().join("bad.nekoplugin");
+            let mut zip = ZipWriter::new(File::create(&package).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("plugin.json", opts).unwrap();
+            zip.start_file(name, opts).unwrap();
+            zip.finish().unwrap();
+
+            let target = tmp.path().join("out");
+            let err = PluginInstaller::extract_zip(&package, &target, &|_| true).unwrap_err();
+            assert!(err.contains("outside its folder"), "{name}: {err}");
+            // Every name is checked before the first file is written.
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "{name}");
+            assert!(!tmp.path().join("evil.txt").exists(), "{name}");
+        }
+    }
+
+    #[test]
     fn install_update_partly_done_and_remove_flow() {
         let tmp = tempfile::tempdir().unwrap();
         let plugins_root = tmp.path().join("plugins");
