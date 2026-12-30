@@ -233,6 +233,18 @@ fn tx_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^tx: (\d+) submitted, (\d+) done, (\d+) failed").unwrap())
 }
 
+// MediaTek and rtw89 append AWDL completions to the RX report. Ignore
+// attempts (sent/tx) and leave tx_submitted unset for the stall detector.
+fn awdl_tx_done(text: &str) -> Option<i64> {
+    if let Some((_, tx)) = text.split_once("; tx: ") {
+        let (acked, _) = tx.split_once(" acked, ")?;
+        return acked.rsplit(" sent, ").next()?.parse().ok();
+    }
+    let (_, tx) = text.split_once("(tx ")?;
+    let (_, ok) = tx.split_once(" CH0 data], ok ")?;
+    ok.split_whitespace().next()?.parse().ok()
+}
+
 pub(crate) const FRAGMENTED_DMA: &str =
     "DMA memory is fragmented. Restart Windows and try again.";
 
@@ -345,6 +357,26 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         return;
     }
 
+    // iwmradio mixes AWDL and station statistics. Match the standalone
+    // ack= field and ignore agg_ack= and st_txok=.
+    if let Some(rest) = text.strip_prefix("stats ch=") {
+        let count = |key: &str| {
+            rest.split_whitespace()
+                .find_map(|field| field.strip_prefix(key)?.parse::<i64>().ok())
+        };
+        if let Some(awdl) = count("awdl=") {
+            events.push(RadioControlEvent::Stats {
+                rx_frames: None,
+                rx_to_us: None,
+                rx_awdl: Some(awdl),
+                tx_submitted: None,
+                tx_done: count("ack="),
+                tx_failed: None,
+            });
+        }
+        return;
+    }
+
     if let Some(rest) = text.strip_prefix("rx: ") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         let rx_frames = if parts.len() >= 2 && parts[1].trim_end_matches(',') == "frames" {
@@ -364,7 +396,7 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
                 rx_to_us,
                 rx_awdl,
                 tx_submitted: None,
-                tx_done: None,
+                tx_done: rx_awdl.and_then(|_| awdl_tx_done(text)),
                 tx_failed: None,
             });
         }
@@ -456,6 +488,54 @@ mod tests {
                 tx_failed: Some(5),
             }]
         );
+    }
+
+    #[test]
+    fn parses_only_successful_awdl_completions_from_combined_reports() {
+        for (line, expected) in [
+            (
+                "08:14:33.100 mtkradio: rx: 25 frames, 3 awdl, 2 addressed to us, 1 our own echoes, \
+                 ba=0/0/0/0; tx: 4 acked, 5 failed",
+                Some(4),
+            ),
+            (
+                "[+005.024s] radio: rx: 25 frames, 3 awdl, 2 addressed to us (0% repeats); \
+                 tx: 9 sent, 0 acked, 9 failed, 1 refused",
+                Some(0),
+            ),
+            (
+                "radio: rx: 25 frames (1 self, 3 AWDL action, 12 data, 7 AWDL data [1 group, \
+                 2 to us, 0 AWDL hardware A1 matches]), 2 addressed to us (0 hardware A1 matches) \
+                 (tx 9 [8 CH0 data], ok 6 [2 ACK requested, 4 no ACK], retry_fail 3, drop 0)",
+                Some(6),
+            ),
+            (
+                "radio: stats ch=44 rx=25 awdl=3 fwd=2 tx=9 ack=7 fail=2 agg_ack=8 st_txok=99",
+                Some(7),
+            ),
+            (
+                "stats ch=149 rx=25 awdl=3 fwd=2 tx=9 fail=9 agg_ack=8 st_txok=99",
+                None,
+            ),
+            (
+                "rx: 25 frames, 3 awdl, 2 addressed to us; tx: 9 sent, 9 failed",
+                None,
+            ),
+        ] {
+            let events = parse_radio_line(line);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [RadioControlEvent::Stats {
+                        rx_awdl: Some(3),
+                        tx_submitted: None,
+                        tx_done,
+                        ..
+                    }] if *tx_done == expected
+                ),
+                "{line}: {events:?}"
+            );
+        }
     }
 
     #[test]

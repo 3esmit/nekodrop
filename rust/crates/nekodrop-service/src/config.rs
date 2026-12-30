@@ -83,14 +83,14 @@ pub struct ServiceConfig {
     pub start_channel: i32,
     /// Last country learned from a peer or a network, `""` if none.
     pub country: String,
-    /// Last 5 GHz channel a peer used (44 or 149), 0 if none.
+    /// Last working 5 GHz peer channel (44 or 149), 0 if none.
     pub peer_channel: i32,
     /// Keep AirDrop on this channel instead of following peers, 0 = automatic.
     pub pin_channel: i32,
     /// Optional 5 GHz AWDL start width per adapter model. Absent = backend policy.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub channel_widths: std::collections::BTreeMap<String, i32>,
-    /// A peer's channel sequence has included 149 here, so 149 is a safe fallback.
+    /// A peer's sequence included 149. This is a hint, not permission to transmit.
     pub peer_visits_149: bool,
     /// Experimental fast unlock of a passive 5 GHz AWDL channel.
     pub fast_unlock: bool,

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
 use crate::card_catalog::ChipKind;
+#[cfg(test)]
+#[path = "supervisor_channel_tests.rs"]
+mod channels;
 #[derive(Default)]
 struct Sim {
     ops: Vec<String>,

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub struct AwdlChannelPolicy;
 
 impl AwdlChannelPolicy {
+    /// Do not follow the same failed peer hint again immediately.
+    pub const FAILED_CHANNEL_COOLDOWN: Duration = Duration::from_secs(300);
     /// Minimum wait after a TX-stall restart before another one may move channels.
     pub const TX_STALL_COOLDOWN: Duration = Duration::from_secs(120);
     /// How long a peer must keep naming a new channel before a 44/149 hop.
@@ -82,6 +84,96 @@ impl AwdlChannelPolicy {
                     && since_start >= Self::MOVE_AFTER_START
                     && (since_awdl_heard >= Self::PEER_HEARD_RECENTLY
                         || peer_steady >= Self::PEER_CHANNEL_LONG)))
+    }
+}
+
+/// The radio reports cumulative, sometimes separate, RX and TX counters.
+/// Missing counters are unknown, so they cannot prove a connected radio is
+/// stuck. After an in-process retune the first sample may belong to the old
+/// channel; only subsequent increases count.
+#[derive(Default)]
+pub(crate) struct ChannelEvidence {
+    retuned: bool,
+    awdl: Counter,
+    addressed: Counter,
+    submitted: Counter,
+    done: Counter,
+}
+
+#[derive(Default)]
+struct Counter {
+    last: Option<i64>,
+    sampled: bool,
+    advanced: bool,
+}
+
+impl Counter {
+    fn observe(&mut self, value: Option<i64>, retuned: bool) {
+        if let Some(n) = value.filter(|n| *n >= 0) {
+            let old = self.last.replace(n);
+            self.sampled |= !retuned || old.is_some() || n == 0;
+            self.advanced |= old.map_or(!retuned && n > 0, |v| n > v);
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.sampled && !self.advanced
+    }
+}
+
+impl ChannelEvidence {
+    pub fn retune(&mut self) {
+        *self = Self {
+            retuned: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn begin_passive(&mut self) {
+        // Keep the baselines but measure progress only in this passive period.
+        for counter in [
+            &mut self.awdl,
+            &mut self.addressed,
+            &mut self.submitted,
+            &mut self.done,
+        ] {
+            counter.advanced = false;
+            counter.sampled = false;
+        }
+    }
+
+    pub fn resume(&mut self) {
+        // Require a new completion after the firmware enables transmission.
+        self.done.advanced = false;
+    }
+
+    pub fn observe(
+        &mut self,
+        awdl: Option<i64>,
+        addressed: Option<i64>,
+        submitted: Option<i64>,
+        done: Option<i64>,
+    ) {
+        self.awdl.observe(awdl, self.retuned);
+        self.addressed.observe(addressed, self.retuned);
+        self.submitted.observe(submitted, self.retuned);
+        self.done.observe(done, self.retuned);
+    }
+
+    pub fn confirmed(&self, matching_peer: bool) -> bool {
+        self.awdl.advanced && self.done.advanced && (matching_peer || self.addressed.advanced)
+    }
+
+    pub fn unsuccessful(&self) -> bool {
+        !self.addressed.advanced && (!self.awdl.advanced || self.done.idle())
+    }
+
+    pub fn silent(&self) -> bool {
+        self.awdl.idle() && !self.addressed.advanced
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.silent() && self.submitted.idle() && self.done.idle()
     }
 }
 

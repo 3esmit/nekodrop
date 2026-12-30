@@ -60,6 +60,8 @@ impl Supervisor {
             s.rt.auto_wifi_failures = 0;
             s.rt.probe = None;
             s.rt.passive = None;
+            s.rt.peer = None;
+            s.rt.evidence = ChannelEvidence::default();
             s.rt.awdl_data = None;
             s.rt.unicast = None;
             s.rt.unhandled_at = None;
@@ -336,9 +338,19 @@ impl Supervisor {
                 return Ok(());
             }
             s.rt.he = launch.awdl_he80_override.unwrap_or(cfg.high_throughput);
+            if s.channel == 0
+                && s.effective_pin() == 0
+                && s.config.peer_channel != 0
+                && s.config.peer_channel != ch
+            {
+                let saved = s.config.peer_channel;
+                s.note(format!(
+                    "AirDrop automatic start on {ch}, bypassing saved channel {saved}"
+                ));
+            }
             s.channel = ch;
-            if s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
-                s.config.peer_channel = ch
+            if s.rt.probing != Some(ch) {
+                s.rt.probing = None;
             }
             s.started_at = now;
             s.last_awdl_heard = now;

@@ -48,7 +48,13 @@ fn event(text: &str) -> Value {
         "wifi" => json!({"event":"wifi","state":arg}),
         "wifi-unsupported" => json!({"event":"wifi","state":"unsupported","reason":arg}),
         "wifi-yield" => json!({"event":"wifi_yield","on":arg=="on"}),
-        "channel" => json!({"event":"channel","state":arg.split_whitespace().last()}),
+        "channel" => {
+            let channel = arg
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<i32>().ok());
+            json!({"event":"channel","channel":channel,"state":arg.split_whitespace().last()})
+        }
         "peer-country" | "country" => json!({"event":"peer","country":arg}),
         "peer-sequence" => {
             json!({"event":"peer","sequence":arg.split_once(' ').map(|(_,s)|s.split(',').filter_map(|n|n.trim().parse::<i32>().ok()).collect::<Vec<_>>())})
@@ -141,16 +147,79 @@ impl SupervisorInner {
             self.rt.retry_at = Some(now + seconds(wait))
         }
     }
-    fn fallback(&self, now: Instant) -> bool {
-        AwdlChannelPolicy::quiet_channel_fallback(
-            self.channel,
-            self.config.peer_visits_149,
-            age(now, self.last_awdl_heard),
-            age(now, self.started_at),
-            age(now, self.last_data),
-            self.rx_awdl > 0,
-            self.effective_pin(),
-        )
+    fn automatic_channel(&self) -> bool {
+        self.effective_pin() == 0
+            && self.trial.is_none()
+            && !(self.traits().station_on_awdl_channel && self.rt.station)
+    }
+
+    fn reported_channel(&mut self, ch: i32, now: Instant) {
+        if ch != self.channel {
+            self.channel = ch;
+            self.rt.peer = None;
+            self.rt.probing = None;
+            self.rt.passive = None;
+            self.rt.evidence.retune();
+            self.last_awdl_heard = now;
+            self.tx_stall.reset();
+        }
+    }
+
+    fn recovery_channel(&self, now: Instant) -> Option<(i32, &'static str)> {
+        if !matches!(self.channel, 44 | 149) {
+            return None;
+        }
+        let idle = age(now, self.last_data);
+        let passive = self.traits().passive_channel_fallback
+            && self.rt.passive.is_some_and(|t| age(now, t) >= seconds(30))
+            && self.rt.evidence.unsuccessful()
+            && idle >= seconds(30)
+            && (self.wifi != "connected" || self.rt.evidence.blocked());
+        let failed_probe = self.rt.probing == Some(self.channel)
+            && age(now, self.started_at) >= AwdlChannelPolicy::QUIET_AFTER_START
+            && idle >= AwdlChannelPolicy::QUIET_MIN_DATA
+            && self.rt.evidence.unsuccessful();
+        // A cached channel can also go quiet without a passive notification.
+        // Only explore on demand, with actual zero RX samples and a long grace
+        // period. A healthy idle station must not keep restarting in the background.
+        let stale = self.channel == self.config.peer_channel
+            && !self.visible_panels.is_empty()
+            && self.rt.evidence.silent()
+            && age(now, self.started_at) >= AwdlChannelPolicy::QUIET_PEER_CHANNEL
+            && idle >= AwdlChannelPolicy::QUIET_MIN_DATA;
+        let quiet = (self.wifi != "connected" || !self.visible_panels.is_empty())
+            && !self.rt.retry_channel_after.contains_key(&149)
+            && AwdlChannelPolicy::quiet_channel_fallback(
+                self.channel,
+                self.config.peer_visits_149,
+                age(now, self.last_awdl_heard),
+                age(now, self.started_at),
+                idle,
+                self.rx_awdl > 0,
+                self.effective_pin(),
+            );
+        let reason = if passive {
+            "passive channel with no AWDL progress"
+        } else if failed_probe {
+            "peer channel did not work"
+        } else if stale {
+            "no peer heard while searching on the saved channel"
+        } else if quiet {
+            "quiet channel after a peer visited 149"
+        } else {
+            return None;
+        };
+        let chip = self.active_profile.as_ref()?.chip;
+        let regional = radio_backends::known_5ghz_social_channel(&self.config.country);
+        // Roll back to a working preference first. Never infer permission for
+        // 149 from a sequence alone. Some radios remap 6 back to the same 5 GHz
+        // channel, in which case relaunching would accomplish nothing.
+        [self.saved_channel(), regional.unwrap_or(44), 6, 44]
+            .into_iter()
+            .filter(|ch| matches!(ch, 6 | 44 | 149))
+            .map(|ch| radio_backends::chip_channel_for(chip, ch, Some(&self.config.country)))
+            .find(|ch| *ch != self.channel && !self.rt.retry_channel_after.contains_key(ch))
+            .map(|ch| (ch, reason))
     }
     /// Looks after the card once Windows has woken; true when that queued work.
     fn wake_up(&mut self, at: Instant) -> bool {
@@ -310,8 +379,10 @@ impl SupervisorInner {
         if !self.visible_panels.is_empty() {
             self.last_use = now
         }
+        self.rt.air_active_until.retain(|_, until| *until > now);
         let quick = self.config.quick_release_ondemand && self.rt.quick.is_some_and(|t| now >= t);
         if self.effective_mode() == NetMode::OnDemand
+            && self.rt.air_active_until.is_empty()
             && (quick
                 || age(now, self.last_use)
                     > seconds(self.config.idle_seconds.clamp(15, 600) as u64))
@@ -325,26 +396,29 @@ impl SupervisorInner {
             self.stop();
             return;
         }
-        let on_wifi_channel = self.traits().station_on_awdl_channel && self.rt.station;
-        if self.effective_pin() == 0 && !on_wifi_channel {
-            let passive = self.traits().passive_channel_fallback
-                && self.rt.passive.is_some_and(|t| age(now, t) >= seconds(30))
-                && self.channel > 14
-                && self.rx_to_us == 0
-                && self.wifi != "connected";
-            if passive || self.fallback(now) {
+        self.rt.retry_channel_after.retain(|_, until| *until > now);
+        if self.automatic_channel() && self.rt.air_active_until.is_empty() && !self.mode_changing {
+            if let Some((next, reason)) = self.recovery_channel(now) {
                 self.rt.peer = None;
-                self.rt.avoid5 = true;
-                self.config.peer_channel = 0;
+                self.rt.probing = None;
+                self.rt.retry_channel_after.insert(
+                    self.channel,
+                    now + AwdlChannelPolicy::FAILED_CHANNEL_COOLDOWN,
+                );
+                // Silence alone is also normal when no peer is nearby.
+                if self.config.peer_channel == self.channel && self.rt.passive.is_some() {
+                    self.config.peer_channel = 0;
+                }
                 self.note(format!(
-                    "channel {} is not usable here; moving to 6",
-                    self.channel
+                    "AirDrop channel {} -> {next}: {reason}, saved channel {}",
+                    self.channel, self.config.peer_channel
                 ));
-                self.queue(Work::Launch(6));
+                self.queue(Work::Launch(next));
                 return;
             }
             if let Some((ch, t)) = self.rt.peer {
                 if ch != self.channel
+                    && !self.rt.retry_channel_after.contains_key(&ch)
                     && AwdlChannelPolicy::channel_move_ready(
                         matches!(self.channel, 44 | 149),
                         age(now, self.last_data),
@@ -353,7 +427,11 @@ impl SupervisorInner {
                         age(now, self.last_awdl_heard),
                     )
                 {
-                    self.note(format!("peer uses channel {ch}; moving there"));
+                    self.rt.probing = Some(ch);
+                    self.note(format!(
+                        "AirDrop channel {} -> {ch}: trying a peer hint, saved channel {}",
+                        self.channel, self.config.peer_channel
+                    ));
                     self.queue(Work::Launch(ch));
                     return;
                 }
@@ -404,32 +482,23 @@ impl Supervisor {
                         save = true
                     }
                 }
-                if v["sequence"]
-                    .as_array()
-                    .is_some_and(|a| a.contains(&json!(149)))
-                    || v["channel"] == 149
+                if !s.config.peer_visits_149
+                    && s.automatic_channel()
+                    && (v["sequence"]
+                        .as_array()
+                        .is_some_and(|a| a.contains(&json!(149)))
+                        || v["channel"] == 149)
                 {
                     s.config.peer_visits_149 = true;
                     save = true
                 }
                 if let Some(ch @ (44 | 149)) = v["channel"].as_i64() {
                     let ch = ch as i32;
-                    if s.effective_pin() == 0 && !s.rt.avoid5 {
-                        if s.rt.peer.is_none_or(|p| p.0 != ch) {
-                            s.rt.peer = Some((ch, now))
-                        }
-                        if s.channel == ch {
-                            s.config.peer_channel = ch;
-                            save = true
-                        }
+                    // Some radios only report a change once. Keep the hint
+                    // during cooldown and gate the actual move in watch().
+                    if s.automatic_channel() && s.rt.peer.is_none_or(|p| p.0 != ch) {
+                        s.rt.peer = Some((ch, now))
                     }
-                }
-            }
-            Some("channel") => {
-                if v["state"] == "active" {
-                    s.rt.passive = None
-                } else if v["state"] == "passive" {
-                    s.rt.passive = Some(now)
                 }
             }
             Some("wifi_yield") => s.rt.yield_until = Some(now + seconds(30)),
@@ -450,7 +519,7 @@ impl Supervisor {
                         save = true
                     }
                     if let Some(ch) = channel {
-                        s.channel = *ch
+                        s.reported_channel(*ch, now);
                     }
                     if let Some(name) = s.rt.pending_scan.take() {
                         s.rt.down = None;
@@ -460,7 +529,7 @@ impl Supervisor {
                     changed = true;
                 }
                 Channel { channel } => {
-                    s.channel = *channel;
+                    s.reported_channel(*channel, now);
                     changed = true
                 }
                 Client { attached } => {
@@ -517,6 +586,8 @@ impl Supervisor {
                     tx_done,
                     tx_failed,
                 } => {
+                    s.rt.evidence
+                        .observe(*rx_awdl, *rx_to_us, *tx_submitted, *tx_done);
                     if let Some(n) = rx_to_us {
                         if *n > s.rx_to_us {
                             s.last_data = now;
@@ -599,6 +670,38 @@ impl Supervisor {
                     s.fault(msg, now);
                     changed = true
                 }
+            }
+        }
+        if v["event"] == "channel" {
+            // Apply the state after the channel number. The legacy beacon
+            // notice has a state only, with no separate Channel event.
+            if v["state"] == "active" && s.rt.passive.take().is_some() {
+                s.rt.evidence.resume();
+            } else if v["state"] == "passive" && s.rt.passive.is_none() {
+                s.rt.passive = Some(now);
+                s.rt.evidence.begin_passive();
+            }
+        }
+        // A hint, a successful launch, or ordinary Wi-Fi traffic alone cannot
+        // establish that this is a useful AWDL channel.
+        if s.state == RadioState::On
+            && s.rt.wanted
+            && !s.mode_changing
+            && s.automatic_channel()
+            && matches!(s.channel, 44 | 149)
+            && s.rt.passive.is_none()
+            && s.rt
+                .evidence
+                .confirmed(s.rt.peer.is_some_and(|p| p.0 == s.channel))
+        {
+            s.rt.probing = None;
+            if s.config.peer_channel != s.channel {
+                let (previous, current) = (s.config.peer_channel, s.channel);
+                s.note(format!(
+                    "AirDrop saved channel {previous} -> {current}: confirmed peer and AWDL TX"
+                ));
+                s.config.peer_channel = s.channel;
+                save = true;
             }
         }
         if save {

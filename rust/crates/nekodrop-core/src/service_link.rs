@@ -264,6 +264,16 @@ impl ServiceLink {
             .await
     }
 
+    /// An AirDrop offer or transfer needs a stable channel. Older services
+    /// ignore the optional flag and still refresh their idle timer.
+    pub async fn touch_airdrop(&self, active: bool) -> bool {
+        self.send_command(json!({
+            "do": service_protocol::commands::TOUCH,
+            "airActive": active,
+        }))
+        .await
+    }
+
     pub async fn transfer_done(&self) -> bool {
         self.send_command(json!({"do": service_protocol::commands::TRANSFER_DONE}))
             .await

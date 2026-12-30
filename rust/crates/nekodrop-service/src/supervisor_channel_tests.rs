@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::*;
+
+fn running(country: &str, peer: i32, pin: i32) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+    let (s, h, t) = setup(
+        ServiceConfig {
+            country: country.into(),
+            peer_channel: peer,
+            pin_channel: pin,
+            ..Default::default()
+        },
+        ChipKind::Iwx,
+    );
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(),
+        channel: 36,
+        passphrase: Some("password".into()),
+        ..Default::default()
+    });
+    s.boot();
+    s.tick(t);
+    let ch = s.snapshot()["channel"].clone();
+    h.line(&format!("ready on channel {ch}"));
+    h.line("event: wifi connected");
+    s.tick(t + sec(1));
+    assert_eq!(s.lock().wifi, "connected");
+    (s, h, t)
+}
+
+fn saved(h: &MockHardwareBackend) -> i32 {
+    h.state().saved_config.as_ref().unwrap().peer_channel
+}
+
+#[test]
+fn startup_weighs_region_against_history_and_respects_manual_choices() {
+    for (country, peer, pin, expected) in [
+        ("JP", 149, 0, 44),
+        ("de", 149, 0, 44),
+        ("US", 149, 0, 149),
+        ("CN", 44, 0, 44),
+        ("", 149, 0, 149),
+        ("00", 149, 0, 149),
+        ("ZZ", 149, 0, 149),
+        ("JP", 0, 0, 6),
+        ("JP", 44, 149, 149),
+        ("US", 149, 6, 6),
+    ] {
+        let (s, h, _) = running(country, peer, pin);
+        assert_eq!(s.snapshot()["channel"], expected, "{country}, pin={pin}");
+        assert_eq!(saved(&h), peer, "startup alone must not overwrite history");
+    }
+}
+
+#[test]
+fn peer_move_needs_fresh_awdl_rx_and_successful_tx_before_saving() {
+    let (s, h, t) = running("US", 0, 0);
+    h.line(r#"{"event":"stats","awdl":50,"tx_done":10}"#);
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(12));
+    assert_eq!(s.snapshot()["channel"], 149);
+    assert_eq!(saved(&h), 0);
+    h.line("ready on channel 149");
+    h.line("event: peer-channel 149");
+    h.line("rx: 100 frames, 4 AWDL action frames, 0 addressed to us");
+    h.line("tx: 3 submitted, 0 done, 3 failed");
+    s.tick(t + sec(13));
+    assert_eq!(saved(&h), 0);
+    h.line("tx: 5 submitted, 2 done, 3 failed");
+    s.tick(t + sec(14));
+    assert_eq!(saved(&h), 149);
+}
+
+#[test]
+fn passive_concurrent_wifi_waits_for_explicit_zero_counters_then_recovers() {
+    let (s, h, t) = running("", 149, 0);
+    h.line("event: peer-country JP");
+    h.line("event: channel 149 passive");
+    h.line("rx: 12345 frames, 0 AWDL action frames, 0 addressed to us");
+    s.tick(t + sec(2));
+    h.line("event: channel 149 passive");
+    s.tick(t + sec(33));
+    assert_eq!(
+        s.snapshot()["channel"],
+        149,
+        "TX counters are still missing"
+    );
+    h.line("tx: 0 submitted, 0 done, 0 failed; 9623 held (passive channel)");
+    s.dispatch(1, &json!({"do":"touch"}), t + sec(34));
+    s.tick(t + sec(34));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 0);
+    h.line("ready on channel 44");
+    h.line("event: channel 44 passive");
+    h.line("event: peer-channel 44");
+    h.line(r#"{"event":"stats","awdl":3,"tx_done":2}"#);
+    s.tick(t + sec(35));
+    assert_eq!(saved(&h), 0);
+    h.line("beacon heard on channel 44: transmitting allowed here");
+    s.tick(t + sec(36));
+    assert_eq!(saved(&h), 0, "completions while passive must not count");
+    h.line(r#"{"event":"stats","awdl":4,"tx_done":3}"#);
+    s.tick(t + sec(37));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn failed_move_rolls_back_and_temporarily_ignores_repeated_hints() {
+    let (s, h, t) = running("US", 44, 0);
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(12));
+    s.tick(t + sec(46));
+    assert_eq!(s.snapshot()["channel"], 149);
+    h.line("ready on channel 149");
+    s.tick(t + sec(47));
+    s.tick(t + sec(136));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 44);
+    h.line("ready on channel 44");
+    h.line("event: wifi connected");
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(137));
+    s.tick(t + sec(190));
+    assert_eq!(s.snapshot()["channel"], 44);
+    s.tick(t + sec(435));
+    assert_eq!(s.snapshot()["channel"], 44);
+    // The radio emits this hint once, even when it arrives during cooldown.
+    s.tick(t + sec(437));
+    assert_eq!(s.snapshot()["channel"], 149);
+}
+
+#[test]
+fn passive_does_not_override_pins_or_an_active_transfer() {
+    for pin in [0, 149] {
+        let (s, h, t) = running("US", 149, pin);
+        h.line("event: channel 149 passive");
+        h.line(r#"{"event":"stats","awdl":0,"tx_submitted":0,"tx_done":0}"#);
+        s.tick(t + sec(2));
+        for id in [1, 2] {
+            s.dispatch(id, &json!({"do":"touch","airActive":true}), t + sec(25));
+        }
+        s.dispatch(1, &json!({"do":"transfer-done"}), t + sec(33));
+        s.tick(t + sec(34));
+        assert_eq!(s.snapshot()["channel"], 149);
+        s.on_client_disconnect(2);
+        s.tick(t + sec(35));
+        assert_eq!(s.snapshot()["channel"], if pin == 0 { 6 } else { 149 });
+    }
+}
+
+#[test]
+fn active_transfer_blocks_peer_hops_until_released_or_expired() {
+    for release in [true, false] {
+        let (s, h, t) = running("US", 0, 0);
+        s.dispatch(1, &json!({"do":"touch","airActive":true}), t + sec(1));
+        h.line("event: peer-channel 44");
+        s.tick(t + sec(20));
+        assert_eq!(s.snapshot()["channel"], 6);
+        if release {
+            s.dispatch(1, &json!({"do":"touch","airActive":false}), t + sec(21));
+        }
+        s.tick(t + sec(if release { 22 } else { 37 }));
+        assert_eq!(s.snapshot()["channel"], 44);
+    }
+}
+
+#[test]
+fn in_process_retune_does_not_reuse_old_cumulative_stats() {
+    let (s, h, t) = running("US", 0, 0);
+    let old = r#"{"event":"stats","awdl":4,"tx_done":20}"#;
+    h.line(old);
+    h.line("event: channel 44 active");
+    h.line("event: peer-channel 44");
+    h.line(old);
+    s.tick(t + sec(2));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 0);
+    h.line(r#"{"event":"stats","awdl":5,"tx_done":21}"#);
+    s.tick(t + sec(3));
+    assert_eq!(saved(&h), 44);
+    h.line(r#"{"event":"channel","channel":149,"state":"active"}"#);
+    h.line("event: peer-channel 149");
+    h.line(r#"{"event":"stats","awdl":5,"tx_done":21}"#);
+    s.tick(t + sec(4));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn silent_cache_is_only_explored_while_searching() {
+    let (s, h, t) = running("US", 149, 0);
+    h.line(r#"{"event":"stats","awdl":0,"tx_done":3}"#);
+    s.tick(t + sec(301));
+    assert_eq!(s.snapshot()["channel"], 149);
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(302));
+    s.tick(t + sec(302));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(saved(&h), 149, "ordinary silence does not disprove history");
+}
+
+#[test]
+fn an_old_hint_plus_broadcast_completions_is_insufficient() {
+    let (s, h, t) = running("US", 0, 0);
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(12));
+    h.line("ready on channel 44");
+    h.line(r#"{"event":"stats","awdl":4,"tx_done":9,"to_us":0}"#);
+    s.tick(t + sec(13));
+    assert_eq!(saved(&h), 0);
+    h.line(r#"{"event":"stats","to_us":1}"#);
+    s.tick(t + sec(14));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn five_ghz_only_avoids_relaunching_on_the_same_channel() {
+    for (country, peer, expected) in [("US", 149, 44), ("DE", 44, 44)] {
+        let (s, h, t) = setup(
+            ServiceConfig {
+                mode: NetMode::Dedicated,
+                country: country.into(),
+                peer_channel: peer,
+                ..Default::default()
+            },
+            ChipKind::Mt7925,
+        );
+        h.state().no_auto_saved = true;
+        s.boot();
+        s.tick(t);
+        h.line(&format!("ready on channel {peer}"));
+        h.line(r#"{"event":"stats","awdl":0,"tx_done":12}"#);
+        s.tick(t + sec(1));
+        let generation = h.state().generation;
+        s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+        s.tick(t + sec(301));
+        assert_eq!(s.snapshot()["channel"], expected);
+        assert_eq!(h.state().generation == generation, peer == expected);
+    }
+}
+
+#[test]
+fn a_manual_trial_neither_learns_nor_recovers() {
+    let (s, h, t) = running("US", 44, 0);
+    s.dispatch(
+        1,
+        &json!({"do":"radio-trial","key":"pinChannel","on":149}),
+        t + sec(1),
+    );
+    s.tick(t + sec(1));
+    h.line("ready on channel 149");
+    h.line("event: peer-channel 149");
+    h.line(r#"{"event":"stats","awdl":1,"tx_done":1,"to_us":1}"#);
+    s.tick(t + sec(2));
+    assert_eq!(s.snapshot()["channel"], 149);
+    assert_eq!(saved(&h), 44);
+    assert!(!s.lock().config.peer_visits_149);
+    s.on_client_disconnect(1);
+    s.tick(t + sec(3));
+    assert_eq!(s.snapshot()["channel"], 44);
+}
+
+#[test]
+fn passive_connected_recovery_requires_both_directions_to_be_idle() {
+    for (rx, submitted, done) in [(0, 1, 0), (1, 0, 0), (0, 1, 1)] {
+        let (s, h, t) = running("", 149, 0);
+        h.line("event: channel 149 passive");
+        h.line(
+            &json!({"event":"stats","awdl":rx,"tx_submitted":submitted,"tx_done":done}).to_string(),
+        );
+        s.tick(t + sec(1));
+        s.tick(t + sec(65));
+        assert_eq!(s.snapshot()["channel"], 149);
+    }
+}
+
+#[test]
+fn stale_sequence_history_does_not_restart_idle_wifi() {
+    let (s, h, t) = running("DE", 149, 0);
+    h.line("event: peer-sequence 3 6,44,149");
+    h.line("event: peer-channel 44");
+    h.line(r#"{"event":"stats","awdl":5,"tx_done":4}"#);
+    s.tick(t + sec(2));
+    assert_eq!(saved(&h), 44);
+    let generation = h.state().generation;
+    s.tick(t + sec(601));
+    assert_eq!(h.state().generation, generation);
+}
+
+#[test]
+fn a_failed_probe_with_rx_but_no_tx_rolls_back() {
+    let (s, h, t) = running("US", 44, 0);
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(12));
+    s.tick(t + sec(46));
+    h.line("ready on channel 149");
+    h.line("event: peer-channel 149");
+    h.line(r#"{"event":"stats","awdl":4,"tx_done":0}"#);
+    s.tick(t + sec(47));
+    s.tick(t + sec(136));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn passive_timeout_uses_progress_since_entering_passive() {
+    let (s, h, t) = running("", 149, 0);
+    let stats = r#"{"event":"stats","awdl":10,"to_us":3,"tx_submitted":47,"tx_done":45}"#;
+    h.line(stats);
+    s.tick(t + sec(5));
+    h.line("event: channel 149 passive");
+    s.tick(t + sec(10));
+    s.tick(t + sec(41));
+    assert_eq!(s.snapshot()["channel"], 149, "no new sample yet");
+    h.line(stats);
+    s.tick(t + sec(42));
+    assert_eq!(s.snapshot()["channel"], 44);
+}

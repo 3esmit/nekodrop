@@ -922,6 +922,58 @@ fn search_lifetime_is_not_receiver_lifetime() {
     assert!(b.should_stop(true, now)); // explicit short discovery
 }
 
+#[derive(Clone, Copy)]
+enum AirActivity {
+    Idle,
+    Pending,
+    Transferring,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AirNotice {
+    Panel,
+    Active(bool),
+    TransferDone,
+}
+
+// A pending offer already needs a stable channel, but only an actual transfer
+// can trigger the service's quick on-demand hand-back. Coalesce a simultaneous
+// heartbeat with the transition so a second touch cannot cancel that hand-back.
+fn air_notice(
+    previous: AirActivity,
+    current: AirActivity,
+    finished: bool,
+    heartbeat: bool,
+    panel: bool,
+) -> Option<AirNotice> {
+    use AirActivity::*;
+    use AirNotice::*;
+    match (previous, current) {
+        (Transferring, Idle) if finished => Some(TransferDone),
+        (Pending | Transferring, Idle) => Some(Active(false)),
+        (Idle, Idle) => (heartbeat && panel).then_some(Panel),
+        (Idle, _) => Some(Active(true)),
+        _ => heartbeat.then_some(Active(true)),
+    }
+}
+
+#[test]
+fn air_touch_distinguishes_offers_transfers_and_panel_heartbeats() {
+    use AirActivity::*;
+    use AirNotice::*;
+    assert_eq!(air_notice(Idle, Idle, true, true, false), None);
+    assert_eq!(air_notice(Idle, Idle, true, true, true), Some(Panel));
+    assert_eq!(air_notice(Idle, Pending, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Idle, Transferring, false, false, true), Some(Active(true)));
+    assert_eq!(air_notice(Pending, Transferring, false, false, true), None);
+    assert_eq!(air_notice(Transferring, Pending, false, false, false), None);
+    assert_eq!(air_notice(Pending, Pending, false, true, false), Some(Active(true)));
+    assert_eq!(air_notice(Transferring, Transferring, false, true, true), Some(Active(true)));
+    assert_eq!(air_notice(Pending, Idle, true, false, true), Some(Active(false)));
+    assert_eq!(air_notice(Transferring, Idle, false, false, false), Some(Active(false)));
+    assert_eq!(air_notice(Transferring, Idle, true, true, true), Some(TransferDone));
+}
+
 async fn run(
     core: CoreRuntime,
     mut rx: mpsc::UnboundedReceiver<Action>,
@@ -1023,7 +1075,7 @@ async fn run(
     }
     let mut yielded = std::collections::HashSet::<String>::new();
     let mut beacon_room = beacon_room::BeaconRoom::default();
-    let mut air_active = false;
+    let mut air_activity = AirActivity::Idle;
     let mut mtav1_hold = false;
     let mut requests = tokio::task::JoinSet::new();
     let mut recent = TransferTrace::default();
@@ -1135,6 +1187,7 @@ async fn run(
             engine_log.record(v);
             if s.mcp.enabled{access.observe(v);}
         }
+        let mut heartbeat = false;
         match input {
             Input::Identity(automatic,changed,pending)=>{
                 identity_dir=nekodrop_core::appleid::AppleIdentity::default_out_dir();
@@ -1705,13 +1758,6 @@ async fn run(
                             beacon_room.event(&v["data"], std::time::Instant::now());
                             dirty = true;
                         }
-                        // An offer is already activity. Cancel a pending on-demand
-                        // hand-back before waiting for a decision or an upload.
-                        if v["protocol"] == "airdrop" && (v["data"]["event"] == "asked"
-                            || v["data"]["event"] == "send" && v["data"]["state"] == "asking")
-                        {
-                            if let Some(link) = d.core.service_link() { link.touch().await; }
-                        }
                         if race.active() {
                             if let Err(e)=race.observe(&d,&mut s,&tr,&v,&race_tx){race.fail(&d,&mut s,e);}
                         }
@@ -1912,16 +1958,16 @@ async fn run(
                     dirty |= s.protocols != protocols;
                     s.protocols = protocols;
                     s.online = !s.protocols.is_empty();
-                    if counter % 250 == 1 && (browse.panel || tr.has_air_work()) {
-                        if let Some(link) = d.core.service_link() {
-                            link.touch().await;
-                        }
-                    }
+                    heartbeat = counter % 250 == 1;
                 }
                 if history {
                     s.history = Arc::new(d.core.history());
                     history = false;
                     dirty = true
+                }
+                // Skip the transfer scans on an otherwise idle 40 ms tick.
+                if !dirty && !heartbeat {
+                    continue;
                 }
                 if dirty {
                     {
@@ -2033,8 +2079,24 @@ async fn run(
                 }
             }
         }
+        let (air, mta_busy) = tr.radio_activity();
+        if let Some(link) = d.core.service_link() {
+            let current = if air {
+                AirActivity::Transferring
+            } else if tr.has_air_work() {
+                AirActivity::Pending
+            } else {
+                AirActivity::Idle
+            };
+            match air_notice(air_activity, current, tr.finished(), heartbeat, browse.panel) {
+                Some(AirNotice::Panel) => { link.touch().await; }
+                Some(AirNotice::Active(active)) => { link.touch_airdrop(active).await; }
+                Some(AirNotice::TransferDone) => { link.transfer_done().await; }
+                None => {}
+            }
+            air_activity = current;
+        }
         if dirty {
-            let (air, mta_busy) = tr.radio_activity();
             let mtav1_busy = tr.mtav1_busy();
             let quiet = air || beacon_room.wanted();
             radio.yield_ble(quiet);
@@ -2052,12 +2114,7 @@ async fn run(
                 if mtav1_busy != mtav1_hold && link.hold_radio(mtav1_busy) {
                     mtav1_hold = mtav1_busy;
                 }
-                if air != air_active {
-                    if air { link.touch().await; }
-                    else if tr.finished() { link.transfer_done().await; }
-                }
             }
-            air_active = air;
         }
     }
     drop(radio);

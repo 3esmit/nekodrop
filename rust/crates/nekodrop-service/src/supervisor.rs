@@ -6,7 +6,7 @@
 //! C# `NekoDropService` over `\\.\pipe\nekodrop`), control command handling, and radio event
 //! ingestion via `RadioControlParser`.
 
-use crate::awdl_policy::{AwdlChannelPolicy, RxDeafDetector, TxStallDetector};
+use crate::awdl_policy::{AwdlChannelPolicy, ChannelEvidence, RxDeafDetector, TxStallDetector};
 use crate::card_catalog::{builtin_profiles, AdapterCapabilities, AdapterProfile};
 use crate::config::{NetMode, ServiceConfig};
 use crate::control_parser::{parse_radio_line, requires_card_recovery, RadioControlEvent};
@@ -202,7 +202,10 @@ struct SupervisorRuntime {
     stall: Option<Instant>,
     passive: Option<Instant>,
     peer: Option<(i32, Instant)>,
-    avoid5: bool,
+    evidence: ChannelEvidence,
+    probing: Option<i32>,
+    retry_channel_after: HashMap<i32, Instant>,
+    air_active_until: HashMap<u64, Instant>,
     commands: VecDeque<String>,
     known: KnownNetworks,
     net: Option<WlanNetwork>,
@@ -280,7 +283,10 @@ impl SupervisorRuntime {
             stall: None,
             passive: None,
             peer: None,
-            avoid5: false,
+            evidence: ChannelEvidence::default(),
+            probing: None,
+            retry_channel_after: HashMap::new(),
+            air_active_until: HashMap::new(),
             commands: VecDeque::new(),
             known,
             net: None,
@@ -422,7 +428,8 @@ impl SupervisorInner {
     }
     fn reset_channel_selection(&mut self) {
         self.rt.peer = None;
-        self.rt.avoid5 = false;
+        self.rt.probing = None;
+        self.rt.retry_channel_after.clear();
         if self.effective_pin() == 0 {
             // A channel selected for a pin or trial must not override the
             // restored peer preference or regional automatic start channel.
@@ -432,22 +439,41 @@ impl SupervisorInner {
     fn default_start_channel(&self) -> i32 {
         match self.active_profile.as_ref().map(|p| p.chip) {
             Some(crate::card_catalog::ChipKind::Mt792x | crate::card_catalog::ChipKind::Mt7902)
-                if self.config.start_channel == 6 && !self.rt.avoid5 =>
+                if self.config.start_channel == 6 =>
             {
                 radio_backends::default_5ghz_social_channel(Some(&self.config.country))
             }
             _ => self.config.start_channel,
         }
     }
+    fn saved_channel(&self) -> i32 {
+        // Older versions persisted untested peer hints. A known preference
+        // for 44 outweighs a cached 149, but 44 also works in UNII-3 regions.
+        let regional = radio_backends::known_5ghz_social_channel(&self.config.country);
+        match (self.config.peer_channel, regional) {
+            (149, Some(44)) => 44,
+            (ch, _) => ch,
+        }
+    }
     fn channel(&self) -> i32 {
+        if matches!(self.effective_pin(), 6 | 44 | 149) {
+            return self.effective_pin();
+        }
+        let now = Instant::now();
         [
-            self.effective_pin(),
             self.channel,
-            self.config.peer_channel,
+            self.saved_channel(),
             self.default_start_channel(),
         ]
         .into_iter()
-        .find(|c| matches!(c, 6 | 44 | 149))
+        .find(|c| {
+            matches!(c, 6 | 44 | 149)
+                && self
+                    .rt
+                    .retry_channel_after
+                    .get(c)
+                    .is_none_or(|until| *until <= now)
+        })
         .unwrap_or(6)
     }
     fn start(&mut self, restart: bool) {
@@ -470,7 +496,6 @@ impl SupervisorInner {
         self.rt.hold = false;
         self.rt.retries = 0;
         self.rt.dma_until = None;
-        self.rt.avoid5 = false;
         self.queue(Work::Launch(self.channel()))
     }
     fn allow_native_retry_once(&mut self) {
@@ -1090,6 +1115,7 @@ impl Supervisor {
                 }
             }
             "client-quit" => {
+                s.rt.air_active_until.remove(&id);
                 s.config.paused_after_quit = true;
                 save = true;
                 s.radio_holds.remove(&id);
@@ -1115,9 +1141,22 @@ impl Supervisor {
             "touch" => {
                 s.last_use = now;
                 s.rt.quick = None;
+                // An open picker also sends touch. Only a transfer or offer
+                // renews this lease, normally every ten seconds.
+                match cmd["airActive"].as_bool() {
+                    Some(true) => {
+                        s.rt.air_active_until
+                            .insert(id, now + Duration::from_secs(35));
+                    }
+                    Some(false) => {
+                        s.rt.air_active_until.remove(&id);
+                    }
+                    None => {}
+                }
                 return replies;
             }
             "transfer-done" => {
+                s.rt.air_active_until.remove(&id);
                 if s.effective_mode() == NetMode::OnDemand
                     && s.state == RadioState::On
                     && s.config.quick_release_ondemand
@@ -1328,6 +1367,7 @@ impl Supervisor {
     pub fn on_client_disconnect(&self, id: u64) {
         let mut s = self.lock();
         let now = Instant::now();
+        s.rt.air_active_until.remove(&id);
         s.radio_holds.remove(&id);
         s.panel(id, false, now);
         if s.trial.is_some_and(|t| t.0 == id) {
