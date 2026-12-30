@@ -1822,9 +1822,38 @@ if (-not $DryRun) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing native component: $required" }
   }
 }
+function Test-TrustedAdminOwner([string]$Path) {
+  try {
+    $sid = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    return $sid -in @('S-1-5-18', 'S-1-5-32-544')
+  } catch {
+    return $false
+  }
+}
+
+function Protect-UntrustedRadioPlugins([string]$Dir, [bool]$DirWasUntrusted) {
+  $radiosPath = Join-Path $Dir 'radios'
+  if (Test-Path -LiteralPath $radiosPath) {
+    $isReparse = [bool]((Get-Item -LiteralPath $radiosPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    if ($DirWasUntrusted -or $isReparse -or (-not (Test-TrustedAdminOwner $radiosPath))) {
+      $quarantine = "$radiosPath.untrusted-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+      Move-Item -LiteralPath $radiosPath -Destination $quarantine -Force
+    }
+  }
+  $serviceJson = Join-Path $Dir 'service.json'
+  if (Test-Path -LiteralPath $serviceJson) {
+    $isReparse = [bool]((Get-Item -LiteralPath $serviceJson -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    if ($DirWasUntrusted -or $isReparse -or (-not (Test-TrustedAdminOwner $serviceJson))) {
+      $quarantine = "$serviceJson.untrusted-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+      Move-Item -LiteralPath $serviceJson -Destination $quarantine -Force
+    }
+  }
+}
+
 # The setup runs this hidden: keep a log, and say what failed through the exit
 # code and install-error.txt, which the setup shows.
 $LogDir = Join-Path $env:ProgramData 'nekodrop'
+$script:ProgramDataWasUntrusted = (Test-Path -LiteralPath $LogDir) -and (-not (Test-TrustedAdminOwner $LogDir))
 New-Item -ItemType Directory -Force $LogDir | Out-Null
 if ((Get-Item -LiteralPath $LogDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
   throw "Refusing reparse point: $LogDir"
@@ -1854,6 +1883,9 @@ $CertSubject = 'CN=nekodrop driver (signed on this PC)'
 $TrustStores = 'Root', 'TrustedPublisher'
 $FirewallGroup = 'nekodrop AirDrop'
 $Service = 'NekoDropService'
+if (-not $DryRun) {
+  Protect-UntrustedRadioPlugins $LogDir $script:ProgramDataWasUntrusted
+}
 
 function Step($what, [scriptblock]$do) {
   "  $what"
