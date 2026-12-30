@@ -80,7 +80,10 @@ the same certificate and key, or identify a receiver across sessions.
   `incoming`, `stored`, `lost` and `send`. The envelope identifies the originating protocol.
 - For AirDrop sends, declining `/Ask` yields `state: "declined"`. If the receiver
   accepts the offer but rejects `/Upload`, the send ends with `state: "failed"`
-  and `reason: "upload_refused"`.
+  and `reason: "upload_refused"`. Once the entire body has been submitted,
+  only HTTP 200 confirms delivery. Other 2xx responses, redirects, HTTP 408
+  or 504, and a missing final receipt yield `state: "failed"` with
+  `reason: "unconfirmed"`. The peer may already have saved the file.
 - `plugin.call` contains `data.id`, `data.name` and `data.args`. Check the requested action
   in the UI before acting. Calls expire after 60 seconds or on worker exit.
 - `runtime.status` lists live protocols. After a daemon restart request the desired

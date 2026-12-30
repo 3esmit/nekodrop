@@ -25,14 +25,49 @@ async fn next_event(
     }
 }
 
+fn install_fixture(root: &Path) -> PathBuf {
+    let fixture =
+        std::env::var_os("NEKODROP_TEST_AIRDROP_LOOPBACK").expect("missing loopback fixture");
+    let worker = root.join("nekodrop-airdrop.exe");
+    fs::copy(fixture, &worker).unwrap();
+    worker
+}
+
+#[tokio::test]
+#[ignore = "set NEKODROP_TEST_AIRDROP_LOOPBACK to the fixture executable (see verify.yml)"]
+async fn upload_refusal_loopback_receiver_panic_fails_worker() {
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(install_fixture(temp.path()))
+        .current_dir(temp.path())
+        .arg("--panic-receiver")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // Keep stdin open so EOF cannot make the sender exit before the panic.
+    let _stdin = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("receiver panic left the worker running")
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(log.contains("injected loopback receiver failure"), "{log}");
+    assert!(
+        log.contains("Loopback receiver exited unexpectedly"),
+        "{log}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "set NEKODROP_TEST_AIRDROP_LOOPBACK to the fixture executable (see verify.yml)"]
 async fn upload_refusal_loopback() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let fixture =
-        std::env::var_os("NEKODROP_TEST_AIRDROP_LOOPBACK").expect("missing loopback fixture");
-    fs::copy(fixture, root.join("nekodrop-airdrop.exe")).unwrap();
+    install_fixture(root);
 
     // Larger than the sender's socket budget so the first response arrives
     // during the upload even on a fast loopback connection.
@@ -58,7 +93,7 @@ async fn upload_refusal_loopback() {
         let target = tr.peers[0].id.clone();
         assert!(target.starts_with("airdrop:"));
 
-        for (i, status) in [413, 507, 200].into_iter().enumerate() {
+        for (i, status) in [413, 507, 204, 408, 504, 200].into_iter().enumerate() {
             tr.send(
                 &core,
                 vec![source.to_string_lossy().into_owned()],
@@ -113,11 +148,17 @@ async fn upload_refusal_loopback() {
                     sha256_file(&received).unwrap()
                 );
             } else {
+                let (reason, key) = match status {
+                    413 | 507 => ("upload_refused", "send.notDelivered"),
+                    204 | 408 | 504 => ("unconfirmed", "send.unconfirmed"),
+                    _ => unreachable!(),
+                };
                 assert_eq!(terminal["state"], "failed");
-                assert_eq!(terminal["reason"], "upload_refused");
+                assert_eq!(terminal["reason"], reason);
+                assert_eq!(tr.outcomes[&target], L::t("send.failed") + &L::t(key));
                 assert_eq!(tr.peers[0].state, "failed");
                 assert_eq!(history[0].status, "failed");
-                assert_eq!(history[0].error, "upload_refused");
+                assert_eq!(history[0].error, reason);
                 assert!(!received.exists());
             }
         }

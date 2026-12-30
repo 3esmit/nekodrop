@@ -11,6 +11,9 @@ const IDLE: Duration = Duration::from_secs(15);
 const LIMIT: u64 = 32 * 1024 * 1024;
 
 async fn receive(listener: TcpListener, tls: TlsAcceptor) {
+    if env::args_os().any(|arg| arg == "--panic-receiver") {
+        panic!("injected loopback receiver failure");
+    }
     let mut peer = plist::Dictionary::new();
     peer.insert("ReceiverComputerName".into(), "Loopback receiver".into());
     peer.insert(
@@ -19,7 +22,7 @@ async fn receive(listener: TcpListener, tls: TlsAcceptor) {
     );
     let mut reply = Vec::new();
     plist::to_writer_binary(&mut reply, &peer).unwrap();
-    let mut responses = [413, 507, 200].into_iter();
+    let mut responses = [413, 507, 204, 408, 504, 200].into_iter();
     let mut early = None;
     loop {
         let (socket, _) = listener.accept().await.unwrap();
@@ -61,9 +64,13 @@ async fn receive(listener: TcpListener, tls: TlsAcceptor) {
             }
         }
         eprintln!("Loopback receiver replying to /Upload with HTTP {status}");
-        conn.respond(status, &[("Content-Length", "0".into())], &[])
-            .await
-            .unwrap();
+        if status == 204 {
+            conn.respond(status, &[], &[]).await.unwrap();
+        } else {
+            conn.respond(status, &[("Content-Length", "0".into())], &[])
+                .await
+                .unwrap();
+        }
         if status == 413 {
             early = Some(conn);
         }
@@ -87,8 +94,8 @@ fn main() -> ExitCode {
         .unwrap();
     let listener = server.block_on(TcpListener::bind("[::1]:0")).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    server.spawn(receive(listener, tls));
-    cli::run_from_args(vec![
+    let receiver = server.spawn(receive(listener, tls));
+    let args = vec![
         "--loopback".into(),
         "--peer".into(),
         addr,
@@ -100,5 +107,18 @@ fn main() -> ExitCode {
         "received".into(),
         "--name".into(),
         "Loopback sender".into(),
-    ])
+    ];
+    let sender = server.spawn_blocking(move || cli::run_from_args(args));
+    server.block_on(async {
+        tokio::select! {
+            biased;
+            result = receiver => {
+                // The peer runs until the sender quits. On failure the CLI
+                // can still be blocked on stdin, so don't wait for it to exit.
+                eprintln!("Loopback receiver exited unexpectedly: {result:?}");
+                std::process::exit(1);
+            }
+            code = sender => code.expect("loopback sender panicked"),
+        }
+    })
 }

@@ -785,6 +785,20 @@ fn ask_result(status: u16) -> Result<Outcome, DeliverError> {
     }
 }
 
+// Only apply this after the entire upload has been submitted. AirDrop uses
+// 200 as its receipt. An unexpected success, redirect or timeout does not
+// establish whether the peer committed the file.
+fn upload_receipt(status: u16) -> Result<Outcome, DeliverError> {
+    match status {
+        200 => Ok(Outcome::Sent),
+        400..=599 if !matches!(status, 408 | 504) => {
+            log::warn!("the receiver refused the upload (status {status})");
+            Ok(Outcome::Refused)
+        }
+        _ => Err(DeliverError::Unconfirmed(format!("final /Upload HTTP {status}"))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver(
     address: Ipv6Addr,
@@ -872,10 +886,9 @@ pub async fn deliver(
     // This connection isn't reused after /Upload. The final response head
     // is decisive; never wait another idle interval for an optional body.
 
-    let status = resp.status();
-    if status != 200 {
-        log::warn!("the receiver refused the upload (status {status})");
-        return Ok(Outcome::Refused);
+    let receipt = upload_receipt(resp.status())?;
+    if receipt != Outcome::Sent {
+        return Ok(receipt);
     }
     let secs = started.elapsed().as_secs_f64().max(0.001);
     let wire = watch.wire.load(Ordering::Relaxed);
@@ -920,6 +933,21 @@ pub async fn deliver_urls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn upload_receipt_distinguishes_refusal_from_uncertain_delivery() {
+        assert_eq!(upload_receipt(200).unwrap(), Outcome::Sent);
+        for status in [400, 401, 403, 413, 415, 422, 500, 507] {
+            assert_eq!(upload_receipt(status).unwrap(), Outcome::Refused, "HTTP {status}");
+        }
+        for status in [201, 202, 204, 206, 299, 301, 307, 408, 504] {
+            assert!(matches!(upload_receipt(status), Err(DeliverError::Unconfirmed(detail))
+                if detail.contains(&status.to_string())), "HTTP {status}");
+        }
+        // The same status during the offer still describes a different outcome.
+        assert_eq!(ask_result(403).unwrap(), Outcome::Declined);
+        assert!(matches!(ask_result(504), Err(DeliverError::Timeout { was_accepted: false })));
+    }
 
     #[test]
     fn upload_reuses_one_frame_without_stale_prefix_or_trailer() {
