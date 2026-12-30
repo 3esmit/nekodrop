@@ -230,6 +230,15 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test AirDrop upload refusal and retry over loopback
+        if: ${{ inputs.crates == '' }}
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust\Cargo.toml --locked -p nekodrop-airdrop --example upload_refusal_loopback
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path rust\Cargo.toml --locked -p nekodrop-desktop -p nekodrop-gpui upload_refusal_loopback -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   rust-release-selftests:
     if: ${{ github.event_name != 'pull_request' && !inputs.skip_selftests && inputs.crates == '' }}
     runs-on: windows-2025

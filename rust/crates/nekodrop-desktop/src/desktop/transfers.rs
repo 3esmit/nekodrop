@@ -1523,6 +1523,10 @@ impl Transfers {
 }
 
 #[cfg(test)]
+#[path = "upload_refusal.rs"]
+mod upload_refusal;
+
+#[cfg(test)]
 mod transfer_parity {
     use super::*;
 
