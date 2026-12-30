@@ -89,6 +89,11 @@ pub struct Output {
     pub radio: bool,
     pub line: String,
 }
+impl Output {
+    fn is_current(&self, radio: u64, awdl: u64) -> bool {
+        self.generation == if self.radio { radio } else { awdl }
+    }
+}
 /// Blocking operations run on the serialized supervisor worker, outside the state lock.
 pub trait HardwareBackend: Send + Sync {
     fn initialize(&self) -> Result<()>;
@@ -166,6 +171,8 @@ struct SupervisorRuntime {
     category: category::State,
     epoch: u64,
     generation: u64,
+    // A live station can retain the radio across several awdld processes.
+    awdl_generation: u64,
     pending: Option<Work>,
     wanted: bool,
     stopping: bool,
@@ -242,8 +249,6 @@ struct SupervisorRuntime {
     hidden: HashSet<String>,
     // None lets a pending boot scan bypass the usual disconnect delay.
     down: Option<Instant>,
-    awdl_data: Option<u64>,
-    unicast: Option<u64>,
     unhandled_at: Option<Instant>,
     unhandled_count: u64,
 }
@@ -253,6 +258,7 @@ impl SupervisorRuntime {
             epoch: 0,
             category: Default::default(),
             generation: 0,
+            awdl_generation: 0,
             pending: None,
             wanted: false,
             stopping: false,
@@ -319,8 +325,6 @@ impl SupervisorRuntime {
             failed: HashMap::new(),
             hidden: HashSet::new(),
             down: Some(now),
-            awdl_data: None,
-            unicast: None,
             unhandled_at: None,
             unhandled_count: 0,
         }
@@ -865,10 +869,11 @@ impl Supervisor {
     // stop() drains child readers before returning. Inspect the departing generation's
     // final output here, before tick discards it as stale or a vendor bind can run.
     fn stop_radio(&self, traits: ChipTraits, generation: u64, epoch: u64) -> (bool, bool) {
+        let awdl_generation = self.lock().rt.awdl_generation;
         let clean = self.hw.stop(traits, false);
         let mut needs_recovery = false;
         for output in self.hw.output() {
-            if output.generation != generation {
+            if !output.is_current(generation, awdl_generation) {
                 continue;
             }
             if output.radio {

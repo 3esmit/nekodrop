@@ -303,6 +303,19 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         return;
     }
 
+    // MediaTek reports an in-process AWDL retune as "channel <old> -> <new>".
+    if let Some((from, to)) = text
+        .strip_prefix("channel ")
+        .and_then(|s| s.split_once(" -> "))
+    {
+        if let (Ok(_), Ok(channel @ 1..)) = (from.parse::<u8>(), to.parse::<u8>()) {
+            events.push(RadioControlEvent::Channel {
+                channel: channel.into(),
+            });
+            return;
+        }
+    }
+
     if let Some(detail) = text.strip_prefix("bring-up failed: ") {
         events.push(RadioControlEvent::Fault {
             kind: "bringup_failed".into(),
@@ -384,8 +397,7 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         } else {
             None
         };
-        // rtw89 counts all BSSIDs in "addressed to us". Only the nested
-        // AWDL data counter can confirm that an AWDL peer reached us.
+        // Prefer rtw89's AWDL-specific diagnostic over its all-BSSID total.
         let rx_to_us = if let Some((_, data)) = rest.split_once(" AWDL data [") {
             data.split_once(" group, ")
                 .and_then(|(_, counts)| counts.split_once(" to us, "))

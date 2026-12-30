@@ -95,9 +95,18 @@ impl AwdlChannelPolicy {
 pub(crate) struct ChannelEvidence {
     retuned: bool,
     awdl: Counter,
-    addressed: Counter,
     submitted: Counter,
     done: Counter,
+    protocol: Option<ProtocolRx>,
+    unicast: bool,
+}
+
+// Old awdld versions only report aggregate data (including multicast).
+// Once unicast is available, a missing or malformed field breaks its baseline
+// without enabling the legacy activity fallback.
+enum ProtocolRx {
+    Data(u64),
+    Unicast(Option<u64>),
 }
 
 #[derive(Default)]
@@ -108,12 +117,21 @@ struct Counter {
 }
 
 impl Counter {
-    fn observe(&mut self, value: Option<i64>, retuned: bool) {
-        if let Some(n) = value.filter(|n| *n >= 0) {
-            let old = self.last.replace(n);
-            self.sampled |= !retuned || old.is_some() || n == 0;
-            self.advanced |= old.map_or(!retuned && n > 0, |v| n > v);
-        }
+    fn regressed(&self, value: Option<i64>) -> bool {
+        self.last
+            .zip(value)
+            .is_some_and(|(old, n)| n >= 0 && n < old)
+    }
+
+    fn observe(&mut self, value: Option<i64>, retuned: bool) -> bool {
+        let Some(n) = value.filter(|n| *n >= 0) else {
+            return false;
+        };
+        let old = self.last.replace(n);
+        self.sampled |= !retuned || old.is_some() || n == 0;
+        let increased = old.map_or(!retuned && n > 0, |v| n > v);
+        self.advanced |= increased;
+        increased
     }
 
     fn idle(&self) -> bool {
@@ -123,20 +141,27 @@ impl Counter {
 
 impl ChannelEvidence {
     pub fn retune(&mut self) {
-        *self = Self {
-            retuned: true,
-            ..Self::default()
+        self.retuned = true;
+        self.awdl = Counter::default();
+        self.submitted = Counter::default();
+        self.done = Counter::default();
+        self.reset_protocol();
+    }
+
+    fn reset_protocol(&mut self) {
+        // The two processes report independently. The next awdld sample
+        // may still include traffic from before the radio's transition.
+        self.protocol = match self.protocol {
+            Some(ProtocolRx::Unicast(_)) => Some(ProtocolRx::Unicast(None)),
+            _ => None,
         };
+        self.unicast = false;
     }
 
     pub fn begin_passive(&mut self) {
-        // Keep the baselines but measure progress only in this passive period.
-        for counter in [
-            &mut self.awdl,
-            &mut self.addressed,
-            &mut self.submitted,
-            &mut self.done,
-        ] {
+        // Keep the radio baselines but measure only this passive period.
+        self.reset_protocol();
+        for counter in [&mut self.awdl, &mut self.submitted, &mut self.done] {
             counter.advanced = false;
             counter.sampled = false;
         }
@@ -147,29 +172,60 @@ impl ChannelEvidence {
         self.done.advanced = false;
     }
 
+    /// Returns true only for a new AWDL action on this channel.
     pub fn observe(
         &mut self,
         awdl: Option<i64>,
-        addressed: Option<i64>,
         submitted: Option<i64>,
         done: Option<i64>,
-    ) {
-        self.awdl.observe(awdl, self.retuned);
-        self.addressed.observe(addressed, self.retuned);
+    ) -> bool {
+        if self.awdl.regressed(awdl)
+            || self.submitted.regressed(submitted)
+            || self.done.regressed(done)
+        {
+            self.retune();
+        }
         self.submitted.observe(submitted, self.retuned);
         self.done.observe(done, self.retuned);
+        self.awdl.observe(awdl, self.retuned)
+    }
+
+    /// Returns activity for the idle timers. Only growth of awdld's decoded
+    /// unicast counter can stand in for a matching peer-channel announcement.
+    pub fn observe_protocol(&mut self, unicast: Option<u64>, legacy_data: Option<u64>) -> bool {
+        use ProtocolRx::*;
+        if let (None, Some(data)) = (unicast, legacy_data) {
+            if !matches!(self.protocol, Some(Unicast(_))) {
+                return matches!(self.protocol.replace(Data(data)), Some(Data(old)) if data > old);
+            }
+        }
+        let previous = self.protocol.replace(Unicast(unicast));
+        match (previous, unicast) {
+            (Some(Unicast(Some(old))), Some(n)) if n >= old => {
+                self.unicast |= n > old;
+                n > old
+            }
+            _ => {
+                self.unicast = false;
+                false
+            }
+        }
+    }
+
+    pub fn heard_awdl(&self) -> bool {
+        self.awdl.advanced
     }
 
     pub fn confirmed(&self, matching_peer: bool) -> bool {
-        self.awdl.advanced && self.done.advanced && (matching_peer || self.addressed.advanced)
+        self.awdl.advanced && self.done.advanced && (matching_peer || self.unicast)
     }
 
     pub fn unsuccessful(&self) -> bool {
-        !self.addressed.advanced && (!self.awdl.advanced || self.done.idle())
+        !self.unicast && (!self.awdl.advanced || self.done.idle())
     }
 
     pub fn silent(&self) -> bool {
-        self.awdl.idle() && !self.addressed.advanced
+        self.awdl.idle() && !self.unicast
     }
 
     pub fn blocked(&self) -> bool {

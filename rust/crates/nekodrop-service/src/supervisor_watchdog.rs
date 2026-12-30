@@ -93,28 +93,23 @@ impl SupervisorInner {
                 }
             }
         }
-        let count = |pattern| {
-            line.split_once(pattern).and_then(|(_, v)| {
-                v.split_whitespace()
-                    .next()?
-                    .trim_end_matches(',')
-                    .parse::<u64>()
-                    .ok()
-            })
-        };
-        let unicast = count("| unicast rx ");
-        if let Some(v) = unicast {
-            if self.rt.unicast.replace(v).is_some_and(|old| old < v) {
+        if let Some((_, stats)) = line.split_once("| rx action ") {
+            let (unicast, legacy) = if let Some((_, value)) = stats.split_once("| unicast rx ") {
+                (
+                    value.split_whitespace().next().and_then(|v| v.parse().ok()),
+                    None,
+                )
+            } else {
+                let data = stats
+                    .split('|')
+                    .next()
+                    .and_then(|rx| rx.split_once(", data "))
+                    .and_then(|(_, value)| value.split_whitespace().next()?.parse().ok());
+                (None, data)
+            };
+            if self.rt.evidence.observe_protocol(unicast, legacy) {
                 self.last_data = now;
                 self.last_use = now
-            }
-        }
-        if line.contains("| rx action ") {
-            if let Some(v) = count(", data ") {
-                if self.rt.awdl_data.replace(v).is_some_and(|old| old < v) && unicast.is_none() {
-                    self.last_data = now;
-                    self.last_use = now
-                }
             }
         }
         Some(std::borrow::Cow::Borrowed(line))
@@ -151,6 +146,33 @@ impl SupervisorInner {
         self.effective_pin() == 0
             && self.trial.is_none()
             && !(self.traits().station_on_awdl_channel && self.rt.station)
+    }
+
+    // Either process may report the last piece of evidence.
+    fn learn_channel(&mut self) -> bool {
+        if self.state != RadioState::On
+            || !self.rt.wanted
+            || self.mode_changing
+            || !self.automatic_channel()
+            || !matches!(self.channel, 44 | 149)
+            || self.rt.passive.is_some()
+            || !self
+                .rt
+                .evidence
+                .confirmed(self.rt.peer.is_some_and(|p| p.0 == self.channel))
+        {
+            return false;
+        }
+        self.rt.probing = None;
+        let (previous, current) = (self.config.peer_channel, self.channel);
+        if previous == current {
+            return false;
+        }
+        self.note(format!(
+            "AirDrop saved channel {previous} -> {current}: confirmed peer and AWDL TX"
+        ));
+        self.config.peer_channel = current;
+        true
     }
 
     fn reported_channel(&mut self, ch: i32, now: Instant) {
@@ -200,7 +222,7 @@ impl SupervisorInner {
                 age(now, self.last_awdl_heard),
                 age(now, self.started_at),
                 idle,
-                self.rx_awdl > 0,
+                self.rt.evidence.heard_awdl(),
                 self.effective_pin(),
             );
         let reason = if passive {
@@ -311,7 +333,7 @@ impl SupervisorInner {
                 self.rt.version,
             ) && resume == awdl
             {
-                self.switched(resume)
+                self.switched(resume, now)
             }
             return;
         }
@@ -591,19 +613,15 @@ impl Supervisor {
                     tx_done,
                     tx_failed,
                 } => {
-                    s.rt.evidence
-                        .observe(*rx_awdl, *rx_to_us, *tx_submitted, *tx_done);
+                    if s.rt.evidence.observe(*rx_awdl, *tx_submitted, *tx_done) {
+                        s.last_awdl_heard = now
+                    }
+                    // Some backends count A1 matches before filtering by BSSID.
+                    // Keep this diagnostic out of both learning and idle timers.
                     if let Some(n) = rx_to_us {
-                        if *n > s.rx_to_us {
-                            s.last_data = now;
-                            s.last_use = now
-                        }
                         s.rx_to_us = *n
                     }
                     if let Some(n) = rx_awdl {
-                        if *n > s.rx_awdl {
-                            s.last_awdl_heard = now
-                        }
                         s.rx_awdl = *n
                     }
                     let ch = s.channel;
@@ -687,28 +705,7 @@ impl Supervisor {
                 s.rt.evidence.begin_passive();
             }
         }
-        // A hint, a successful launch, or ordinary Wi-Fi traffic alone cannot
-        // establish that this is a useful AWDL channel.
-        if s.state == RadioState::On
-            && s.rt.wanted
-            && !s.mode_changing
-            && s.automatic_channel()
-            && matches!(s.channel, 44 | 149)
-            && s.rt.passive.is_none()
-            && s.rt
-                .evidence
-                .confirmed(s.rt.peer.is_some_and(|p| p.0 == s.channel))
-        {
-            s.rt.probing = None;
-            if s.config.peer_channel != s.channel {
-                let (previous, current) = (s.config.peer_channel, s.channel);
-                s.note(format!(
-                    "AirDrop saved channel {previous} -> {current}: confirmed peer and AWDL TX"
-                ));
-                s.config.peer_channel = s.channel;
-                save = true;
-            }
-        }
+        save |= s.learn_channel();
         if save {
             self.save(&s)
         }
@@ -801,7 +798,9 @@ impl Supervisor {
         for output in self.hw.output() {
             let log_line = {
                 let mut s = self.lock();
-                if output.generation != s.rt.generation {
+                if !output.is_current(s.rt.generation, s.rt.awdl_generation)
+                    || !output.radio && !s.rt.awdl_started
+                {
                     continue;
                 }
                 if !s.rt.wanted
@@ -821,10 +820,17 @@ impl Supervisor {
                     }
                     continue;
                 }
-                if output.radio {
+                // During a live mode switch the new awdld may announce IPv6
+                // before the radio confirms attachment. Keep those notifications
+                // but do not learn or refresh activity until the switch finishes.
+                if output.radio || s.rt.retained || s.rt.switch.is_some() {
                     Some(std::borrow::Cow::Borrowed(output.line.as_str()))
                 } else {
-                    s.awdl_line(&output.line, now)
+                    let line = s.awdl_line(&output.line, now);
+                    if s.learn_channel() {
+                        self.save(&s);
+                    }
+                    line
                 }
             };
             if let Some(logged) = log_line {

@@ -84,6 +84,7 @@ fn passive_concurrent_wifi_waits_for_explicit_zero_counters_then_recovers() {
         149,
         "TX counters are still missing"
     );
+    h.line("rx: 25000 frames, 0 AWDL action frames, 81 addressed to us");
     h.line("tx: 0 submitted, 0 done, 0 failed; 9623 held (passive channel)");
     s.dispatch(1, &json!({"do":"touch"}), t + sec(34));
     s.tick(t + sec(34));
@@ -258,6 +259,7 @@ fn silent_cache_is_only_explored_while_searching() {
     s.tick(t + sec(301));
     assert_eq!(s.snapshot()["channel"], 149);
     s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(302));
+    h.line("rx: 245 frames, 0 AWDL action frames, 45 addressed to us");
     s.tick(t + sec(302));
     assert_eq!(s.snapshot()["channel"], 6);
     assert_eq!(saved(&h), 149, "ordinary silence does not disprove history");
@@ -282,29 +284,87 @@ fn retuning_to_a_saved_channel_starts_a_new_silence_window() {
     assert_eq!(saved(&h), 149);
 }
 
-#[test]
-fn rtw89_ignores_non_awdl_traffic_when_learning_a_peer_channel() {
+fn on_44(chip: ChipKind) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
     let (s, h, t) = setup(
         ServiceConfig {
             mode: NetMode::Dedicated,
             start_channel: 44,
             ..Default::default()
         },
-        ChipKind::Rtw89,
+        chip,
     );
+    h.state().no_auto_saved = true;
     s.boot();
     s.tick(t);
+    assert_eq!(s.snapshot()["channel"], 44, "{chip:?}");
     h.line("ready on channel 44");
-    // Both samples have AWDL actions, successful TX and traffic addressed
-    // to this device. Only the second has an AWDL data frame for us.
-    for (at, to_us) in [(2, 0), (3, 1)] {
-        h.line(&format!(
-            "radio: rx: 25 frames (1 self, {at} AWDL action, 12 data, 7 AWDL data [1 group, \
-             {to_us} to us, 0 AWDL hardware A1 matches]), 5 addressed to us (0 hardware A1 matches) \
-             (tx 9 [8 CH0 data], ok 6 [2 ACK requested, 4 no ACK], retry_fail 3, drop 0)"
-        ));
-        s.tick(t + sec(at));
-        assert_eq!(saved(&h), if to_us == 0 { 0 } else { 44 });
+    s.tick(t + sec(1));
+    (s, h, t)
+}
+
+#[test]
+fn radio_counters_alone_never_substitute_for_protocol_unicast() {
+    use ChipKind::*;
+    for (chip, rx, tx) in [
+        (
+            Iwx,
+            "radio: rx: 916 frames, 25 AWDL action frames (5 PSF, 20 MIF; last -39 dBm), \
+             47 addressed to us, 451 data, FCS removed 437",
+            "radio: tx: 170 submitted, 170 done, 0 failed; unicast: 0 resent",
+        ),
+        (
+            QcaWcn7850,
+            "radio: rx: 25 frames, 5 addressed to us, 3 AWDL action frames",
+            "radio: tx: 9 submitted, 4 done, 5 failed",
+        ),
+        (
+            Mt792x,
+            "08:14:33.100 mtkradio: rx: 25 frames, 3 awdl, 2 addressed to us, 1 our own echoes, \
+             ba=0/0/0/0; tx: 4 acked, 5 failed",
+            "",
+        ),
+        (
+            Mt7925,
+            "[+005.024s] radio: rx: 25 frames, 3 awdl, 2 addressed to us (0% repeats); \
+             tx: 9 sent, 4 acked, 5 failed, 1 refused",
+            "",
+        ),
+        (
+            Rtw89,
+            "radio: rx: 25 frames (1 self, 3 AWDL action, 12 data, 7 AWDL data [1 group, \
+             2 to us, 0 AWDL hardware A1 matches]), 5 addressed to us (0 hardware A1 matches) \
+             (tx 9 [8 CH0 data], ok 6 [2 ACK requested, 4 no ACK], retry_fail 3, drop 0)",
+            "",
+        ),
+        (
+            Iwm,
+            "radio: stats ch=44 rx=25 awdl=3 fwd=2 tx=9 ack=7 fail=2 agg_ack=8 st_txok=99",
+            "",
+        ),
+    ] {
+        let (s, h, t) = on_44(chip);
+        let before = {
+            let s = s.lock();
+            (s.last_data, s.last_use)
+        };
+        h.line(rx);
+        if !tx.is_empty() {
+            h.line(tx);
+        }
+        h.unicast(17);
+        h.unicast(17);
+        s.tick(t + sec(2));
+        assert_eq!(saved(&h), 0, "{chip:?}");
+        {
+            let s = s.lock();
+            assert_eq!((s.last_data, s.last_use), before, "{chip:?}");
+            if chip == Rtw89 {
+                assert_eq!(s.rx_to_us, 2, "keep the AWDL-specific diagnostic");
+            }
+        }
+        h.unicast(31);
+        s.tick(t + sec(3));
+        assert_eq!(saved(&h), 44, "{chip:?}: no further radio line");
     }
 }
 
@@ -318,7 +378,142 @@ fn an_old_hint_plus_broadcast_completions_is_insufficient() {
     s.tick(t + sec(13));
     assert_eq!(saved(&h), 0);
     h.line(r#"{"event":"stats","to_us":1}"#);
+    h.line("event: peer-channel 149");
     s.tick(t + sec(14));
+    assert_eq!(saved(&h), 0);
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(15));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn relaunch_rejects_both_old_output_streams_and_requires_new_unicast_growth() {
+    let (s, h, t) = running("US", 0, 0);
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(2));
+    h.unicast(5);
+    h.unicast(6);
+    h.line("event: peer-channel 44");
+    let late = std::mem::take(&mut h.state().lines);
+    s.tick(t + sec(12));
+    h.line("ready on channel 44");
+    s.tick(t + sec(13));
+    h.line(r#"{"event":"stats","awdl":1,"tx_done":1}"#);
+    h.unicast(1);
+    h.state().lines.extend(late);
+    s.tick(t + sec(14));
+    assert_eq!(saved(&h), 0);
+    h.unicast(2);
+    s.tick(t + sec(15));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn only_current_protocol_progress_protects_a_passive_channel() {
+    let (s, h, t) = running("US", 149, 0);
+    h.line("event: channel 149 passive");
+    h.line(r#"{"event":"stats","awdl":0,"tx_submitted":0,"tx_done":0}"#);
+    h.unicast(17);
+    h.unicast(31);
+    s.tick(t + sec(2));
+    s.tick(t + sec(95));
+    assert_eq!(s.snapshot()["channel"], 149);
+    h.unicast(1);
+    s.tick(t + sec(96));
+    assert_eq!(s.snapshot()["channel"], 6);
+}
+
+#[test]
+fn a_retune_does_not_extend_quiet_time_with_old_actions_or_unrelated_data() {
+    let (s, h, t) = running("US", 149, 0);
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+    h.line("event: peer-sequence 3 6,44,149");
+    h.line(r#"{"event":"stats","awdl":7}"#);
+    h.line("event: channel 44 active");
+    s.tick(t + sec(2));
+    h.line(r#"{"event":"stats","awdl":8,"to_us":35}"#);
+    s.tick(t + sec(91));
+    assert_eq!(s.snapshot()["channel"], 44);
+    h.line(r#"{"event":"stats","awdl":8,"to_us":40}"#);
+    s.tick(t + sec(92));
+    assert_eq!(s.snapshot()["channel"], 149);
+}
+
+#[test]
+fn protocol_unicast_still_requires_both_radio_directions_in_either_order() {
+    let rx = "rx: 100 frames, 4 AWDL action frames, 0 addressed to us";
+    let tx = "tx: 5 submitted, 2 done, 3 failed";
+    for (first, last) in [(rx, tx), (tx, rx)] {
+        let (s, h, t) = on_44(ChipKind::Iwx);
+        h.unicast(17);
+        h.unicast(31);
+        h.line("tx: 3 submitted, 0 done, 3 failed");
+        h.line(first);
+        s.tick(t + sec(2));
+        assert_eq!(saved(&h), 0);
+        h.line(last);
+        s.tick(t + sec(3));
+        assert_eq!(saved(&h), 44);
+    }
+}
+
+#[test]
+fn retune_discards_protocol_progress_and_rebases_the_first_late_sample() {
+    let (s, h, t) = on_44(ChipKind::Iwx);
+    h.unicast(17);
+    h.unicast(31);
+    h.line("event: peer-channel 44");
+    h.line("event: channel 149 active");
+    h.line(r#"{"event":"stats","awdl":10,"tx_done":15}"#);
+    s.tick(t + sec(2));
+    h.line(r#"{"event":"stats","awdl":11,"tx_done":16}"#);
+    h.unicast(38);
+    s.tick(t + sec(3));
+    assert_eq!(saved(&h), 0);
+    assert_eq!(s.lock().last_data, t + sec(2));
+    h.unicast(39);
+    s.tick(t + sec(4));
+    assert_eq!(saved(&h), 149);
+}
+
+#[test]
+fn missing_or_invalid_protocol_fields_cannot_confirm_a_channel() {
+    let (s, h, t) = on_44(ChipKind::Iwx);
+    let legacy = "INFO : peers 1 | rx action 6, data 10 | tx action 8, data 9 | sync tree";
+    h.awdl_line(legacy);
+    h.awdl_line(&legacy.replace("data 10", "data 11"));
+    h.line(r#"{"event":"stats","awdl":4,"tx_done":2,"to_us":7}"#);
+    s.tick(t + sec(2));
+    assert_eq!(saved(&h), 0);
+    assert_eq!(s.lock().last_data, t + sec(2), "legacy activity only");
+    h.unicast(5);
+    h.awdl_line(&legacy.replace("data 10", "data 12"));
+    h.awdl_line("INFO : peers 1 | rx action 8, data 13 | tx action 9, data 9 | unicast rx -1");
+    h.line("INFO : peers 1 | rx action 6, data 14 | tx action 8, data 9 | unicast rx 6");
+    s.tick(t + sec(3));
+    assert_eq!(saved(&h), 0);
+    assert_ne!(s.lock().last_data, t + sec(3));
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(4));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn counter_rollbacks_do_not_mix_old_and_new_progress() {
+    let (s, h, t) = on_44(ChipKind::Iwx);
+    h.unicast(17);
+    h.unicast(31);
+    h.unicast(1);
+    h.line(r#"{"event":"stats","awdl":5,"tx_done":4}"#);
+    s.tick(t + sec(2));
+    assert_eq!(saved(&h), 0);
+    h.line(r#"{"event":"stats","awdl":0,"tx_done":0}"#);
+    h.unicast(2);
+    h.unicast(3);
+    s.tick(t + sec(3));
+    assert_eq!(saved(&h), 0);
+    h.line(r#"{"event":"stats","awdl":1,"tx_done":1}"#);
+    s.tick(t + sec(4));
     assert_eq!(saved(&h), 44);
 }
 
@@ -422,6 +617,7 @@ fn a_failed_probe_with_rx_but_no_tx_rolls_back() {
     h.line("event: peer-channel 149");
     h.line(r#"{"event":"stats","awdl":4,"tx_done":0}"#);
     s.tick(t + sec(47));
+    h.line(r#"{"event":"stats","to_us":18}"#);
     s.tick(t + sec(136));
     assert_eq!(s.snapshot()["channel"], 44);
     assert_eq!(saved(&h), 44);
@@ -432,12 +628,93 @@ fn passive_timeout_uses_progress_since_entering_passive() {
     let (s, h, t) = running("", 149, 0);
     let stats = r#"{"event":"stats","awdl":10,"to_us":3,"tx_submitted":47,"tx_done":45}"#;
     h.line(stats);
+    h.unicast(17);
     s.tick(t + sec(5));
     h.line("event: channel 149 passive");
+    h.unicast(31); // The first protocol sample can include pre-passive traffic.
     s.tick(t + sec(10));
     s.tick(t + sec(41));
     assert_eq!(s.snapshot()["channel"], 149, "no new sample yet");
     h.line(stats);
     s.tick(t + sec(42));
     assert_eq!(s.snapshot()["channel"], 44);
+}
+
+#[test]
+fn restarting_only_awdld_discards_queued_protocol_output_and_old_evidence() {
+    let (s, h, t) = setup(
+        ServiceConfig {
+            start_channel: 44,
+            ..Default::default()
+        },
+        ChipKind::Mt7925,
+    );
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(),
+        channel: 36,
+        passphrase: Some("password".into()),
+        ..Default::default()
+    });
+    s.boot();
+    s.tick(t);
+    h.line("ready on channel 44");
+    h.line("client connected");
+    h.line("event: wifi connected");
+    s.tick(t + sec(1));
+    h.unicast(3);
+    h.unicast(4);
+    h.line("event: peer-channel 44");
+    h.line("event: peer-sequence 3 6,44,149");
+    s.tick(t + sec(2));
+    let radio = h.state().generation;
+    s.dispatch(1, &json!({"do":"mode","mode":"off"}), t + sec(3));
+    s.tick(t + sec(3));
+    h.line("client gone");
+    s.tick(t + sec(4));
+    assert_eq!(s.snapshot()["stationRetained"], true);
+    h.unicast(88);
+    let late = h.state().lines.pop().unwrap();
+    let t = t + sec(310);
+    s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(5));
+    s.tick(t + sec(5));
+    s.lock().rt.ipv6_retries = 1;
+    h.awdl_line("INFO : host interface awdl0, index 47");
+    h.line("client connected");
+    s.tick(t + sec(6));
+    assert_eq!(s.lock().rt.ipv6_retries, 0);
+    assert_eq!(s.lock().last_awdl_heard, t + sec(6));
+    assert_eq!(h.state().generation, radio);
+    assert_eq!(s.snapshot()["radio"], "on");
+    h.line(r#"{"event":"stats","awdl":10,"tx_done":15}"#);
+    h.line(r#"{"event":"stats","awdl":11,"tx_done":16}"#);
+    h.unicast(5);
+    h.state().lines.push(late);
+    s.tick(t + sec(7));
+    assert_eq!(saved(&h), 0);
+    h.unicast(6);
+    s.tick(t + sec(8));
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn mediatek_channel_changes_isolate_protocol_and_radio_counters() {
+    for (chip, line) in [
+        (ChipKind::Mt792x, "08:14:33.100 mtkradio: channel 44 -> 149"),
+        (ChipKind::Mt7925, "[+005.024s] radio: channel 44 -> 149"),
+    ] {
+        let (s, h, t) = on_44(chip);
+        h.unicast(5);
+        h.unicast(6);
+        h.line(line);
+        h.line("radio: channel 149 -> 44 failed");
+        h.line(r#"{"event":"stats","awdl":4,"tx_done":5}"#);
+        h.line(r#"{"event":"stats","awdl":5,"tx_done":6}"#);
+        h.unicast(7);
+        s.tick(t + sec(2));
+        assert_eq!(s.snapshot()["channel"], 149);
+        assert_eq!(saved(&h), 0);
+        h.unicast(8);
+        s.tick(t + sec(3));
+        assert_eq!(saved(&h), 149);
+    }
 }

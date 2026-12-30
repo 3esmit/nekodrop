@@ -62,8 +62,6 @@ impl Supervisor {
             s.rt.passive = None;
             s.rt.peer = None;
             s.rt.evidence = ChannelEvidence::default();
-            s.rt.awdl_data = None;
-            s.rt.unicast = None;
             s.rt.unhandled_at = None;
             s.rt.unhandled_count = 0;
             let native_retry = s.rt.native_retry_epoch.take() == Some(epoch);
@@ -379,7 +377,8 @@ impl Supervisor {
     }
     pub(super) fn start_awdl(&self) -> Result<()> {
         let (ch, he, single, stable, no_rotation, no_ldpc, g) = {
-            let s = self.lock();
+            let mut s = self.lock();
+            s.rt.awdl_generation += 1;
             // A concurrent BE200 or BE201 listener cannot change its MAC without a firmware restart.
             // A card whose radio daemon keeps the advertised MAC (for example RTL8851BU)
             // declares the trait instead; speculative host rotation only churns discovery.
@@ -399,7 +398,7 @@ impl Supervisor {
                 s.config.stable_awdl_address,
                 no_rotation,
                 s.traits().no_rx_ldpc,
-                s.rt.generation,
+                s.rt.awdl_generation,
             )
         };
         self.hw.awdl(ch, he, single, stable, no_rotation, no_ldpc, g)
@@ -430,7 +429,7 @@ impl Supervisor {
         if !ok {
             s.switch_failed()
         } else if awdl_pipe_confirmed(resume, attached, changed, version, version) {
-            s.switched(resume)
+            s.switched(resume, now)
         } else {
             s.rt.switch = Some((resume, version, now))
         }
@@ -444,7 +443,16 @@ impl SupervisorInner {
             self.start(true)
         }
     }
-    pub(super) fn switched(&mut self, resume: bool) {
+    pub(super) fn switched(&mut self, resume: bool, now: Instant) {
+        // The radio keeps counting while only the station is running.
+        // Start with new baselines when the AWDL pipe is reattached.
+        if resume {
+            self.rt.evidence.retune();
+            self.rt.peer = None;
+            self.rt.probing = None;
+            self.rt.passive = self.rt.passive.map(|_| now);
+            self.last_awdl_heard = now;
+        }
         self.rt.retained = !resume;
         self.state = if resume {
             RadioState::On
