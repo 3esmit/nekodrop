@@ -1425,6 +1425,10 @@ async fn run_send(
                 sent_ok = outcome == Outcome::Sent;
                 break;
             }
+            Err(DeliverError::UnconfirmedResponse(status)) => {
+                watch.unconfirmed_response(status);
+                break;
+            }
             Err(DeliverError::Unconfirmed(detail)) => {
                 watch.state("failed", Some(watch.total()), Some("unconfirmed"), Some(&detail));
                 break;

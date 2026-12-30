@@ -1574,6 +1574,10 @@ impl Transfers {
 }
 
 #[cfg(test)]
+#[path = "upload_refusal.rs"]
+mod upload_refusal;
+
+#[cfg(test)]
 mod transfer_parity {
     use super::*;
 
@@ -2020,23 +2024,40 @@ mod transfer_parity {
     }
 
     #[test]
-    fn reverse_receive_send_feedback_expires_without_removing_live_phone() {
-        for (state, ms) in [("sent", 3500), ("cancelled", 2200)] {
+    fn airdrop_send_feedback_releases_the_peer_and_keeps_upload_failures_visible() {
+        for (state, expiry) in [("sent", Some(3500)), ("cancelled", Some(2200)), ("failed", None)] {
             with_airdrop(|core, tr| {
                 let mut p = PeerDevice::new("phone","phone","airdrop");
                 p.busy = true;
+                p.state = "finishing".into();
                 tr.peers.push(p);
                 tr.outgoing.insert("tx".into(), Outgoing {
-                    device:"phone".into(), peer_name:"phone".into(), air:Some(AirSend::Connecting), items:vec!["a.txt".into()], relay_from:None,
+                    device:"phone".into(), peer_name:"phone".into(), air:Some(AirSend::Transferring), items:vec!["a.txt".into()], relay_from:None,
                     progress:0., armed:None, meter:Meter::default(),
                 });
                 let before = Instant::now();
-                air(core, tr, json!({"event":"send","id":"tx","state":state}));
-                assert!(!tr.reset_completed(before + std::time::Duration::from_millis(ms-1)));
-                assert_eq!(tr.peers[0].state, state);
-                assert!(tr.reset_completed(Instant::now() + std::time::Duration::from_millis(ms)));
-                assert_eq!(tr.peers[0].state, "");
-                assert!(tr.finished());
+                let mut event = json!({"event":"send","id":"tx","state":state});
+                if state == "failed" {
+                    event["reason"] = json!("upload_refused");
+                }
+                assert!(tr.radio_activity().0);
+                air(core, tr, event.clone());
+                assert!(tr.finished() && !tr.has_air_work() && !tr.peers[0].busy);
+                if let Some(ms) = expiry {
+                    assert!(!tr.reset_completed(before + std::time::Duration::from_millis(ms-1)));
+                    assert_eq!(tr.peers[0].state, state);
+                    assert!(tr.reset_completed(Instant::now() + std::time::Duration::from_millis(ms)));
+                    assert_eq!(tr.peers[0].state, "");
+                } else {
+                    air(core, tr, event);
+                    assert!(!tr.reset_completed(Instant::now() + std::time::Duration::from_secs(5)));
+                    assert_eq!(tr.peers[0].state, "failed");
+                    assert_eq!(tr.outcomes["phone"], L::t("send.failed") + &L::t("send.notDelivered"));
+                    let history = core.history();
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(history[0].status, "failed");
+                    assert_eq!(history[0].error, "upload_refused");
+                }
             });
         }
     }
