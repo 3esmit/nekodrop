@@ -6,6 +6,44 @@
 
 ---
 
+## v3.8.8 (Preview / 预览版)
+
+### 中文
+
+#### 网卡与无线
+
+- **Qualcomm WCN7850（`17AA:E0E6`，ThinkPad T14s Gen 6 / NCM825）**：新增已实测 OEM 板型自动接管与精确 BDF 匹配；`qcaradio` 默认启用 `AlignAuto` 内存对齐策略（大于 512 KiB 的首轮 WLFW 段按 2 的幂对齐，`<= 512 KiB` 分片保持 64 KiB），修复高内存连续主机上首轮 `QMI RESPOND_MEM` 触发固件 `SYSERR` 的问题（#891，感谢 @Sailiono）。
+- **Intel Wireless-AC 8265（`8086:24FD`）**：在 `iwmradio` 中新增 8000 系列 / API 36 实验性按需 AirDrop 后端支持（#887，感谢 @yadaklinus）。
+- **Intel AX211（Panther Lake GF，`8086:E440` / `SUBSYS_00948086`）**：屏蔽该板型的高吞吐（HE80）选项与 `--he80` 启动参数，避免开启后单播接收为 0 导致无法发现设备，不影响其他 AX211 型号（#831）。
+- **AWDL 自动选频与被动信道恢复**：仅在当前自动信道出现 AWDL 单播或对端通告后才写入信道缓存；当 Wi-Fi 在线且当前 5 GHz 信道持续被动无收发时自动回退至可用信道，并隔离睡眠唤醒与建连重试统计（#872，感谢 @KagurazakaHanabi）。
+- **MSI AXE5400 GUAXE54（`0DB0:991D`）**：新增可选的 149 信道单次试探脚本及文档，失败后自动回退至 6 信道（#882，感谢 @Alecmin038）。
+
+#### 互传、界面与工具
+
+- **AirDrop `/Upload` 拒收恢复**：修复对端接受 `/Ask` 后拒收 `/Upload` 时界面持续忙碌的问题，区分明确拒收与回执未确认状态，避免模糊 HTTP 回复误伤路由速率评分，并新增 TLS 回环回归测试（#886，感谢 @KagurazakaHanabi）。
+- **华为分享文件夹接收（实验性）**：当文件夹请求的主文件数（字段 3）为 0 且总字节数非零时，仅在字段 6 与字段 7 分类求和一致且合法时采用交叉核对后的文件数；证据不足时仍安全拒收并补充脱敏数值诊断（#828、#894）。
+- **深色模式确认框**：修复深色模式下「自动接收」确认弹窗出现白底白字的问题（#892，感谢 @charleszhang309）。
+- **Windows 11 register-proxy 离线验证脚本**：完善写入被中断时的临时目录清理并改用校验后的输出路径（#884，感谢 @monnyschouten94-arch）。
+
+### English
+
+#### Adapters & Radio
+
+- **Qualcomm WCN7850 (`17AA:E0E6`, ThinkPad T14s Gen 6 / NCM825)**: Add verified OEM board takeover with exact BDF matching and switch `qcaradio` to `AlignAuto` by default (power-of-2 alignment for `> 512 KiB` Round-1 WLFW segments, 64 KiB for `<= 512 KiB` chunks), resolving Round-1 `QMI RESPOND_MEM` firmware `SYSERR` on unfragmented high-RAM hosts (#891, thanks @Sailiono).
+- **Intel Wireless-AC 8265 (`8086:24FD`)**: Add experimental On-Demand AirDrop support in `iwmradio` for the 8000-family / API 36 firmware and legacy RX path (#887, thanks @yadaklinus).
+- **Intel AX211 (Panther Lake GF, `8086:E440` / `SUBSYS_00948086`)**: Disable the High-Throughput (HE80) option and `--he80` launch flag on this specific board so enabling it no longer causes zero unicast RX data and broken discovery, while keeping other AX211 models unchanged (#831).
+- **AWDL channel validation & passive recovery**: Persist auto-selected AWDL channels only after observing AWDL unicast or peer activity on that channel, recover automatically from passive no-traffic 5 GHz channels, and isolate sleep/wake and connection-retry stats (#872, thanks @KagurazakaHanabi).
+- **MSI AXE5400 GUAXE54 (`0DB0:991D`)**: Add an opt-in channel 149 trial script and guide with one fallback to channel 6 (#882, thanks @Alecmin038).
+
+#### Transfers, UI & Tooling
+
+- **AirDrop `/Upload` refusal handling**: Release pending sends and clear peer busy state when a receiver accepts `/Ask` and then refuses `/Upload`, distinguish definite rejections from unconfirmed final HTTP replies without degrading route scoring, and add a TLS loopback test (#886, thanks @KagurazakaHanabi).
+- **Huawei Share folder offers (experimental)**: Cross-check field 6 against the sum of extension counts in field 7 when a folder offer reports zero in field 3 with non-zero total bytes; continue rejecting uncorroborated offers with redacted count diagnostics (#828, #894).
+- **Dark-mode auto-accept dialog**: Fix white-on-white text in the auto-accept confirmation dialog under dark mode (#892, thanks @charleszhang309).
+- **Windows 11 register-proxy offline check**: Clean up interrupted INF writes and write directly to the validated output path (#884, thanks @monnyschouten94-arch).
+
+---
+
 ## v3.8.7 (Preview / 预览版)
 
 ### 中文
