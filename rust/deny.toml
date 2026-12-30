@@ -15,14 +15,7 @@ yanked = "warn"
 # Known on 2026-12-29. Remove an entry when its fix lands; new advisories still fail.
 ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes from p256 0.13; needs a p256 upgrade" },
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; use rustls-pki-types instead" },
-    { id = "RUSTSEC-2026-0724", reason = "zbus is used on Linux only; fixed in 5.19.1" },
-    { id = "RUSTSEC-2026-0367", reason = "ZipArchive::extract is not used; fixed in zip 9.0.0" },
-    { id = "RUSTSEC-2026-0368", reason = "ZipArchive::extract is not used; fixed in zip 9.0.0" },
-    { id = "RUSTSEC-2026-0369", reason = "ZipArchive::extract is not used; fixed in zip 9.0.0" },
-    { id = "RUSTSEC-2026-0429", reason = "ZipArchive::extract is not used; fixed in zip 9.0.0" },
-    { id = "RUSTSEC-2026-0545", reason = "The AES feature of zip is off; fixed in zip 9.0.0" },
-    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader is not used; fixed in zip 9.0.5" },
+    { id = "RUSTSEC-2026-0740", reason = "zbus 6 is used on Linux only (gpui_platform_linux); fixed in 6.10.0" },
 ]
 
 [licenses]

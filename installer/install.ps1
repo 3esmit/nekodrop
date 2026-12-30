@@ -972,12 +972,14 @@ function Clear-NekoArm64LeftoverDriver(
     }
   }
   $cerThumbprint = if ($cerInfo.Valid) { $cerInfo.Thumbprint } else { $null }
-  if (-not $cerThumbprint -and $removedInfs.Count -eq 0) {
-    # Neither a confirmed driver package nor an exported signing cert from this
-    # install was found; skip sweeping certificate stores by subject alone.
+  if (-not $cerThumbprint) {
+    # Removing a driver package does not tell which certificate signed it, and
+    # the subject is the same on every install: without a thumbprint keep them all.
+    $removedAny = $removedInfs.Count -gt 0
     return [pscustomobject]@{
-      Skipped = $true; Reason = 'no-confirmed-leftover'
-      RemovedInfs = @(); FailedInfs = @()
+      Skipped = -not $removedAny
+      Reason = if ($removedAny) { 'cert-unknown' } else { 'no-confirmed-leftover' }
+      RemovedInfs = $removedInfs; FailedInfs = @()
       RemovedCerts = @(); CertsSkipped = $true; Messages = $messages
     }
   }
@@ -985,7 +987,7 @@ function Clear-NekoArm64LeftoverDriver(
   foreach ($storeName in $Stores) {
     try {
       $certs = @(Get-NekoMachineCertificates $storeName | Where-Object {
-        $_.Subject -eq $Subject -and (-not $cerThumbprint -or $_.Thumbprint -eq $cerThumbprint)
+        $_.Subject -eq $Subject -and $_.Thumbprint -eq $cerThumbprint
       })
       foreach ($c in $certs) {
         Remove-NekoMachineCertificate $c.PSPath
@@ -1629,6 +1631,16 @@ if ($SelfTest) {
           ($state.RemovedCerts -join ',') -ne 'Root\AAA111,TrustedPublisher\AAA111' -or
           (Test-Path -LiteralPath $cerFile)) {
         throw "ARM64 confirmed cleanup mismatch: $($rOk.Reason) / $($state.RemovedCerts -join ',')"
+      }
+
+      # Case 6b: the driver packages go, but no .cer says which certificate signed
+      # them -> both certificates with our subject stay.
+      $state.PnpCalls.Clear(); $state.RemovedCerts.Clear(); $state.CertReads = 0
+      $state.CerInfo = [pscustomobject]@{ Exists = $false; Valid = $false; Thumbprint = $null; Path = $cerFile }
+      $rNoCer = Clear-NekoArm64LeftoverDriver -Arm64 $true -TargetDir $cleanupTmp -Subject $fixtureSubject -Stores $fixtureStores
+      if ($rNoCer.Reason -ne 'cert-unknown' -or $rNoCer.Skipped -or -not $rNoCer.CertsSkipped -or
+          ($rNoCer.RemovedInfs -join ',') -ne 'oem12.inf,oem13.inf' -or $state.RemovedCerts.Count -ne 0) {
+        throw 'without a signing thumbprint every certificate must stay'
       }
 
       # Case 7: ARM64 TAP marker validation, failure retention and success cleanup.
