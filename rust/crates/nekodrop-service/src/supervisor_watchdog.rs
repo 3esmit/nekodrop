@@ -185,12 +185,12 @@ impl SupervisorInner {
             && idle >= AwdlChannelPolicy::QUIET_MIN_DATA
             && self.rt.evidence.unsuccessful();
         // A cached channel can also go quiet without a passive notification.
-        // Only explore on demand, with actual zero RX samples and a long grace
-        // period. A healthy idle station must not keep restarting in the background.
+        // Count the grace period from the last retune, even when the same
+        // radio process has already been running for several minutes.
         let stale = self.channel == self.config.peer_channel
             && !self.visible_panels.is_empty()
             && self.rt.evidence.silent()
-            && age(now, self.started_at) >= AwdlChannelPolicy::QUIET_PEER_CHANNEL
+            && age(now, self.last_awdl_heard) >= AwdlChannelPolicy::QUIET_PEER_CHANNEL
             && idle >= AwdlChannelPolicy::QUIET_MIN_DATA;
         let quiet = (self.wifi != "connected" || !self.visible_panels.is_empty())
             && !self.rt.retry_channel_after.contains_key(&149)

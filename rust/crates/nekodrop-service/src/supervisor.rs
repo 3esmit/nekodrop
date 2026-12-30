@@ -464,15 +464,24 @@ impl SupervisorInner {
             self.channel,
             self.saved_channel(),
             self.default_start_channel(),
+            6,
+            44,
         ]
         .into_iter()
-        .find(|c| {
-            matches!(c, 6 | 44 | 149)
-                && self
-                    .rt
-                    .retry_channel_after
-                    .get(c)
-                    .is_none_or(|until| *until <= now)
+        .filter(|ch| matches!(ch, 6 | 44 | 149))
+        .find(|&ch| {
+            if self.rt.retry_channel_after.is_empty() {
+                return true;
+            }
+            // Check the channel the backend will actually use. On 5 GHz-only
+            // radios a request for 6 can resolve to the channel we just left.
+            let actual = self.active_profile.as_ref().map_or(ch, |profile| {
+                radio_backends::chip_channel_for(profile.chip, ch, Some(&self.config.country))
+            });
+            self.rt
+                .retry_channel_after
+                .get(&actual)
+                .is_none_or(|until| *until <= now)
         })
         .unwrap_or(6)
     }

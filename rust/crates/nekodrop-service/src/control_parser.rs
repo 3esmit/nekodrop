@@ -384,11 +384,19 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         } else {
             None
         };
-        let rx_to_us = parts
-            .iter()
-            .position(|&p| p == "addressed")
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| parts[i].parse::<i64>().ok());
+        // rtw89 counts all BSSIDs in "addressed to us". Only the nested
+        // AWDL data counter can confirm that an AWDL peer reached us.
+        let rx_to_us = if let Some((_, data)) = rest.split_once(" AWDL data [") {
+            data.split_once(" group, ")
+                .and_then(|(_, counts)| counts.split_once(" to us, "))
+                .and_then(|(n, _)| n.parse().ok())
+        } else {
+            parts
+                .iter()
+                .position(|&p| p == "addressed")
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| parts[i].parse::<i64>().ok())
+        };
         let rx_awdl = parse_awdl_count(text);
         if rx_frames.is_some() || rx_to_us.is_some() || rx_awdl.is_some() {
             events.push(RadioControlEvent::Stats {

@@ -264,6 +264,51 @@ fn silent_cache_is_only_explored_while_searching() {
 }
 
 #[test]
+fn retuning_to_a_saved_channel_starts_a_new_silence_window() {
+    let (s, h, t) = running("US", 149, 0);
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+    h.line("event: channel 6 active");
+    s.tick(t + sec(2));
+    assert_eq!(s.snapshot()["channel"], 6);
+
+    h.line("event: channel 149 active");
+    h.line(r#"{"event":"stats","awdl":0}"#);
+    s.tick(t + sec(301));
+    assert_eq!(s.snapshot()["channel"], 149);
+    s.tick(t + sec(600));
+    assert_eq!(s.snapshot()["channel"], 149);
+    s.tick(t + sec(601));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(saved(&h), 149);
+}
+
+#[test]
+fn rtw89_ignores_non_awdl_traffic_when_learning_a_peer_channel() {
+    let (s, h, t) = setup(
+        ServiceConfig {
+            mode: NetMode::Dedicated,
+            start_channel: 44,
+            ..Default::default()
+        },
+        ChipKind::Rtw89,
+    );
+    s.boot();
+    s.tick(t);
+    h.line("ready on channel 44");
+    // Both samples have AWDL actions, successful TX and traffic addressed
+    // to this device. Only the second has an AWDL data frame for us.
+    for (at, to_us) in [(2, 0), (3, 1)] {
+        h.line(&format!(
+            "radio: rx: 25 frames (1 self, {at} AWDL action, 12 data, 7 AWDL data [1 group, \
+             {to_us} to us, 0 AWDL hardware A1 matches]), 5 addressed to us (0 hardware A1 matches) \
+             (tx 9 [8 CH0 data], ok 6 [2 ACK requested, 4 no ACK], retry_fail 3, drop 0)"
+        ));
+        s.tick(t + sec(at));
+        assert_eq!(saved(&h), if to_us == 0 { 0 } else { 44 });
+    }
+}
+
+#[test]
 fn an_old_hint_plus_broadcast_completions_is_insufficient() {
     let (s, h, t) = running("US", 0, 0);
     h.line("event: peer-channel 44");
@@ -278,7 +323,7 @@ fn an_old_hint_plus_broadcast_completions_is_insufficient() {
 }
 
 #[test]
-fn five_ghz_only_avoids_relaunching_on_the_same_channel() {
+fn five_ghz_only_avoids_relaunching_on_the_same_or_cooling_channel() {
     for (country, peer, expected) in [("US", 149, 44), ("DE", 44, 44)] {
         let (s, h, t) = setup(
             ServiceConfig {
@@ -300,6 +345,18 @@ fn five_ghz_only_avoids_relaunching_on_the_same_channel() {
         s.tick(t + sec(301));
         assert_eq!(s.snapshot()["channel"], expected);
         assert_eq!(h.state().generation == generation, peer == expected);
+
+        // Hand-back clears the current channel. A request for 6 on this
+        // backend must not map straight back to the failed 149 on reopen.
+        h.line(&format!("ready on channel {expected}"));
+        s.tick(t + sec(302));
+        s.dispatch(1, &json!({"do":"client-quit"}), t + sec(303));
+        s.tick(t + sec(303));
+        assert_eq!(s.snapshot()["radio"], "off");
+        assert_eq!(saved(&h), peer);
+        s.dispatch(2, &json!({"do":"client-open"}), t + sec(304));
+        s.tick(t + sec(304));
+        assert_eq!(s.snapshot()["channel"], expected);
     }
 }
 
