@@ -10,6 +10,8 @@
 
 ### 中文
 
+- **安全修复，建议更新**：AirDrop 的「总是接受」以前只看对方自报的名称和型号，别的设备改成同样的名字也能免询问传入。现在还会核对由 Apple 签发的 Apple ID 证书，名称、型号和 Apple ID 都一致才自动接收。已有的设备不用重新添加，它下次发来文件并通过核对时会自动补上。无法核对 Apple ID 的设备每次都会询问，也不再显示「总是接受」。
+- 自动接收选择「仅限联系人」时，同样要先通过这项核对。感谢私下报告此问题的用户。
 - Windows on ARM64 安装时自动改为仅局域网互传，不再卡在驱动步骤，设置页也不再显示「服务未运行」（#857、#858）。
 - 网卡停在 Code 10 时，重启服务后仍保留恢复状态，避免反复尝试（#803）。
 - 修复 UTF-16 链接快捷方式无法识别、长网址快捷方式保存时丢失扩展名，以及名称带点的实况照片与视频编号不一致（#852、#853、#854）。
@@ -18,6 +20,8 @@
 
 ### English
 
+- **Security fix, please update.** “Always accept” for AirDrop only looked at the name and model a sender gives, so another device using the same name could send files without a prompt. nekodrop now also checks the Apple ID certificate issued by Apple, and accepts automatically only when name, model and Apple ID all match. Devices already on your list need no action: an entry is completed the next time that device sends and passes the check. Devices whose Apple ID can't be verified always ask and no longer show “Always accept”.
+- Automatic acceptance for Contacts Only now requires the same check. Thanks to the user who reported this privately.
 - On Windows on ARM64, Setup now installs LAN sharing only instead of stopping at the driver step, and Settings no longer reports that the service is not running (#857, #858).
 - When a card is stuck at Code 10, its recovery state now survives service restarts, which avoids repeated attempts (#803).
 - Fix UTF-16 link shortcuts that were not recognized, long web address shortcuts that lost their extension, and mismatched numbering for Live Photo pairs with dots in the name (#852, #853, #854).
