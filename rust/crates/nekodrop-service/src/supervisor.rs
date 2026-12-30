@@ -175,6 +175,12 @@ enum Work {
     Return,
     Switch(bool),
 }
+
+struct AirLease {
+    until: Instant,
+    connecting: bool,
+}
+
 struct SupervisorRuntime {
     category: category::State,
     epoch: u64,
@@ -228,7 +234,7 @@ struct SupervisorRuntime {
     evidence: ChannelEvidence,
     probing: Option<i32>,
     retry_channel_after: HashMap<i32, Instant>,
-    air_active_until: HashMap<u64, Instant>,
+    air_leases: HashMap<u64, AirLease>,
     commands: VecDeque<String>,
     known: KnownNetworks,
     net: Option<WlanNetwork>,
@@ -313,7 +319,7 @@ impl SupervisorRuntime {
             evidence: ChannelEvidence::default(),
             probing: None,
             retry_channel_after: HashMap::new(),
-            air_active_until: HashMap::new(),
+            air_leases: HashMap::new(),
             commands: VecDeque::new(),
             known,
             net: None,
@@ -1270,7 +1276,7 @@ impl Supervisor {
                 }
             }
             "client-quit" => {
-                s.rt.air_active_until.remove(&id);
+                s.rt.air_leases.remove(&id);
                 s.config.paused_after_quit = true;
                 save = true;
                 s.radio_holds.remove(&id);
@@ -1296,22 +1302,25 @@ impl Supervisor {
             "touch" => {
                 s.last_use = now;
                 s.rt.quick = None;
-                // An open picker also sends touch. Only a transfer or offer
-                // renews this lease, normally every ten seconds.
+                // Panel touches leave this pipe's lease alone. Older clients
+                // don't distinguish connecting from an established offer.
                 match cmd["airActive"].as_bool() {
                     Some(true) => {
-                        s.rt.air_active_until
-                            .insert(id, now + Duration::from_secs(35));
+                        let lease = AirLease {
+                            until: now + Duration::from_secs(35),
+                            connecting: cmd["airConnecting"].as_bool().unwrap_or(false),
+                        };
+                        s.rt.air_leases.insert(id, lease);
                     }
                     Some(false) => {
-                        s.rt.air_active_until.remove(&id);
+                        s.rt.air_leases.remove(&id);
                     }
                     None => {}
                 }
                 return replies;
             }
             "transfer-done" => {
-                s.rt.air_active_until.remove(&id);
+                s.rt.air_leases.remove(&id);
                 if s.effective_mode() == NetMode::OnDemand
                     && s.state == RadioState::On
                     && s.config.quick_release_ondemand
@@ -1519,7 +1528,7 @@ impl Supervisor {
     pub fn on_client_disconnect(&self, id: u64) {
         let mut s = self.lock();
         let now = Instant::now();
-        s.rt.air_active_until.remove(&id);
+        s.rt.air_leases.remove(&id);
         s.radio_holds.remove(&id);
         s.panel(id, false, now);
         if s.trial.is_some_and(|t| t.0 == id) {

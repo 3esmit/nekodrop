@@ -925,13 +925,15 @@ fn search_lifetime_is_not_receiver_lifetime() {
 #[derive(Clone, Copy)]
 enum AirActivity {
     Idle,
-    Pending,
+    Connecting,
+    Offer,
     Transferring,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum AirNotice {
     Panel,
+    Connect,
     Active(bool),
     TransferDone,
 }
@@ -943,9 +945,9 @@ fn service_reconnected(connection: &mut tokio::sync::watch::Receiver<bool>) -> b
     connected.has_changed() && *connected
 }
 
-// A pending offer already needs a stable channel, but only an actual transfer
-// can trigger the service's quick on-demand hand-back. Coalesce a simultaneous
-// heartbeat with the transition so a second touch cannot cancel that hand-back.
+// Upgrade or downgrade a connection attempt immediately when /Ask starts or
+// drops. Only a transfer can trigger quick hand-back. Coalesce its final
+// heartbeat so a second touch cannot cancel that hand-back.
 fn air_notice(
     previous: AirActivity,
     current: AirActivity,
@@ -957,10 +959,12 @@ fn air_notice(
     use AirNotice::*;
     match (previous, current) {
         (Transferring, Idle) if finished => Some(TransferDone),
-        (Pending | Transferring, Idle) => Some(Active(false)),
         (Idle, Idle) => (heartbeat && panel).then_some(Panel),
-        (Idle, _) => Some(Active(true)),
-        _ => heartbeat.then_some(Active(true)),
+        (_, Idle) => Some(Active(false)),
+        (Connecting, Connecting) => heartbeat.then_some(Connect),
+        (_, Connecting) => Some(Connect),
+        (Offer | Transferring, Offer | Transferring) => heartbeat.then_some(Active(true)),
+        (_, Offer | Transferring) => Some(Active(true)),
     }
 }
 
@@ -973,13 +977,17 @@ fn reconnect_renews_air_activity_once_without_waiting_for_the_heartbeat() {
     assert!(!service_reconnected(&mut rx));
     tx.send(true).unwrap();
     assert!(service_reconnected(&mut rx));
-    for state in [Pending, Transferring] {
+    for (state, notice) in [
+        (Connecting, AirNotice::Connect),
+        (Offer, AirNotice::Active(true)),
+        (Transferring, AirNotice::Active(true)),
+    ] {
         tx.send(false).unwrap();
         tx.send(true).unwrap();
         let refresh = service_reconnected(&mut rx);
         assert_eq!(
             air_notice(state, state, false, refresh, false),
-            Some(AirNotice::Active(true)),
+            Some(notice),
         );
         assert!(!service_reconnected(&mut rx));
     }
@@ -991,13 +999,21 @@ fn air_touch_distinguishes_offers_transfers_and_panel_heartbeats() {
     use AirNotice::*;
     assert_eq!(air_notice(Idle, Idle, true, true, false), None);
     assert_eq!(air_notice(Idle, Idle, true, true, true), Some(Panel));
-    assert_eq!(air_notice(Idle, Pending, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Idle, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Connecting, false, false, true), None);
+    assert_eq!(air_notice(Connecting, Connecting, false, true, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Offer, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Offer, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Transferring, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Transferring, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Idle, true, true, false), Some(Active(false)));
+    assert_eq!(air_notice(Idle, Offer, false, false, false), Some(Active(true)));
     assert_eq!(air_notice(Idle, Transferring, false, false, true), Some(Active(true)));
-    assert_eq!(air_notice(Pending, Transferring, false, false, true), None);
-    assert_eq!(air_notice(Transferring, Pending, false, false, false), None);
-    assert_eq!(air_notice(Pending, Pending, false, true, false), Some(Active(true)));
+    assert_eq!(air_notice(Offer, Transferring, false, false, true), None);
+    assert_eq!(air_notice(Transferring, Offer, false, false, false), None);
+    assert_eq!(air_notice(Offer, Offer, false, true, false), Some(Active(true)));
     assert_eq!(air_notice(Transferring, Transferring, false, true, true), Some(Active(true)));
-    assert_eq!(air_notice(Pending, Idle, true, false, true), Some(Active(false)));
+    assert_eq!(air_notice(Offer, Idle, true, false, true), Some(Active(false)));
     assert_eq!(air_notice(Transferring, Idle, false, false, false), Some(Active(false)));
     assert_eq!(air_notice(Transferring, Idle, true, true, true), Some(TransferDone));
 }
@@ -2119,13 +2135,16 @@ async fn run(
         if let Some(link) = d.core.service_link() {
             let current = if air {
                 AirActivity::Transferring
+            } else if tr.has_air_offer() {
+                AirActivity::Offer
             } else if tr.has_air_work() {
-                AirActivity::Pending
+                AirActivity::Connecting
             } else {
                 AirActivity::Idle
             };
             match air_notice(air_activity, current, tr.finished(), heartbeat, browse.panel) {
                 Some(AirNotice::Panel) => { link.touch().await; }
+                Some(AirNotice::Connect) => { link.touch_airdrop_connecting().await; }
                 Some(AirNotice::Active(active)) => { link.touch_airdrop(active).await; }
                 Some(AirNotice::TransferDone) => { link.transfer_done().await; }
                 None => {}

@@ -197,6 +197,101 @@ fn failed_move_rolls_back_and_temporarily_ignores_repeated_hints() {
 }
 
 #[test]
+fn connecting_heartbeats_allow_passive_recovery_only_with_zero_progress() {
+    let (s, h, t) = running("", 149, 0);
+    h.line("event: peer-country JP");
+    h.line("event: channel 149 passive");
+    h.line("rx: 30 frames, 0 AWDL action frames, 0 addressed to us");
+    s.tick(t + sec(2));
+    let connecting = json!({"do":"touch","airActive":true,"airConnecting":true});
+    for elapsed in [3, 13, 23, 33] {
+        s.dispatch(1, &connecting, t + sec(elapsed));
+        s.tick(t + sec(elapsed));
+        assert_eq!(s.snapshot()["channel"], 149, "missing TX at {elapsed}s");
+    }
+    h.line("tx: 0 submitted, 0 done, 0 failed; 426 held (passive channel)");
+    s.tick(t + sec(34));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 0);
+}
+
+#[test]
+fn a_live_offer_or_transfer_wins_over_connecting_clients_until_retry_or_release() {
+    for retry in [true, false] {
+        let (s, h, t) = running("US", 149, 0);
+        h.line("event: channel 149 passive");
+        h.line(r#"{"event":"stats","awdl":0,"tx_submitted":0,"tx_done":0}"#);
+        s.tick(t + sec(2));
+        let connecting = json!({"do":"touch","airActive":true,"airConnecting":true});
+        s.dispatch(1, &connecting, t + sec(25));
+        // A client without the optional qualifier still holds the channel.
+        s.dispatch(1, &json!({"do":"touch","airActive":true}), t + sec(30));
+        s.dispatch(2, &connecting, t + sec(31));
+        s.dispatch(1, &json!({"do":"touch"}), t + sec(32));
+        s.tick(t + sec(33));
+        assert_eq!(s.snapshot()["channel"], 149);
+        if retry {
+            s.dispatch(1, &connecting, t + sec(34));
+        } else {
+            s.on_client_disconnect(1);
+        }
+        s.tick(t + sec(35));
+        assert_eq!(s.snapshot()["channel"], 6);
+    }
+}
+
+#[test]
+fn connecting_allows_silent_cache_recovery_but_not_when_a_peer_is_heard() {
+    for heard in [false, true] {
+        let (s, h, t) = running("US", 149, 0);
+        s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+        h.line(r#"{"event":"stats","awdl":0,"tx_done":3}"#);
+        s.tick(t + sec(2));
+        let connecting = json!({"do":"touch","airActive":true,"airConnecting":true});
+        s.dispatch(1, &connecting, t + sec(295));
+        if heard {
+            h.line(r#"{"event":"stats","awdl":1,"tx_done":3}"#);
+        }
+        s.tick(t + sec(299));
+        assert_eq!(s.snapshot()["channel"], 149);
+        s.tick(t + sec(301));
+        assert_eq!(s.snapshot()["channel"], if heard { 149 } else { 6 });
+        assert_eq!(saved(&h), 149);
+    }
+}
+
+#[test]
+fn connecting_still_prevents_unrelated_peer_hops_and_on_demand_hand_back() {
+    let (s, h, t) = setup(
+        ServiceConfig {
+            mode: NetMode::OnDemand,
+            quick_release_ondemand: true,
+            idle_seconds: 15,
+            ..Default::default()
+        },
+        ChipKind::Iwx,
+    );
+    s.boot();
+    s.tick(t);
+    s.dispatch(1, &json!({"do":"wake"}), t);
+    s.tick(t);
+    h.line("ready on channel 6");
+    s.tick(t);
+    let connecting = json!({"do":"touch","airActive":true,"airConnecting":true});
+    s.dispatch(1, &connecting, t + sec(1));
+    s.dispatch(2, &json!({"do":"transfer-done"}), t + sec(2));
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(20));
+    assert!(h.state().radio);
+    assert_eq!(s.snapshot()["channel"], 6);
+    s.tick(t + sec(37));
+    assert!(
+        !h.state().radio,
+        "expired connection must release the radio"
+    );
+}
+
+#[test]
 fn passive_does_not_override_pins_or_an_active_transfer() {
     for pin in [0, 149] {
         let (s, h, t) = running("US", 149, pin);

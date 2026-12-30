@@ -278,6 +278,17 @@ impl ServiceLink {
         .await
     }
 
+    /// Keep the radio while connecting, but allow recovery on a dead channel.
+    /// Services without this qualifier keep the previous, stricter lease.
+    pub async fn touch_airdrop_connecting(&self) -> bool {
+        self.send_command(json!({
+            "do": service_protocol::commands::TOUCH,
+            "airActive": true,
+            "airConnecting": true,
+        }))
+        .await
+    }
+
     pub async fn transfer_done(&self) -> bool {
         self.send_command(json!({"do": service_protocol::commands::TRANSFER_DONE}))
             .await

@@ -152,6 +152,7 @@ struct RelayOrigin {
 
 struct Outgoing {
     device: String,
+    air_offer: bool,
     relay_from: Option<RelayOrigin>,
     items: Vec<String>,
     progress: f64,
@@ -510,6 +511,13 @@ impl Transfers {
     pub fn has_air_work(&self) -> bool {
         self.incoming.values().any(|r| r.protocol == "airdrop")
             || self.peers.iter().any(|p| p.protocol == "airdrop" && p.busy)
+    }
+
+    // An outgoing job is already "asking" while queued or connecting.
+    // Only a live /Ask needs the same channel while waiting for a decision.
+    pub fn has_air_offer(&self) -> bool {
+        self.incoming.values().any(|r| r.protocol == "airdrop" && !r.receiving)
+            || self.outgoing.values().any(|job| job.air_offer)
     }
 
     pub fn wake_empty_radar(&self, core: &CoreRuntime) {
@@ -1188,6 +1196,7 @@ impl Transfers {
                     return Ok(false);
                 };
                 let state = field(msg, "state");
+                send.air_offer = protocol == "airdrop" && state == "asking" && msg["phase"] == "ask";
                 if let Some(done) = msg["done"].as_u64().or_else(|| msg["sent"].as_u64()) {
                     if state == "sending" {
                         send.meter.update(done, Instant::now());
@@ -1363,6 +1372,7 @@ impl Transfers {
                         id,
                         Outgoing {
                             device: key,
+                            air_offer: false,
                             relay_from: relay_from.take(),
                             items: files.clone(),
                             progress: 0.,
@@ -1607,6 +1617,39 @@ mod transfer_parity {
     }
 
     #[test]
+    fn only_live_air_offers_hold_the_channel_across_retries_and_parallel_requests() {
+        with_airdrop(|core, tr| {
+            let mut p = PeerDevice::new("phone", "phone", "airdrop");
+            p.busy = true;
+            p.state = "asking".into();
+            tr.peers.push(p);
+            tr.outgoing.insert("tx".into(), Outgoing {
+                device:"phone".into(), air_offer:false, items:vec!["a.txt".into()], relay_from:None,
+                progress:0., armed:None, meter:Meter::default(),
+            });
+            let phase = |tr: &mut Transfers, phase: &str| {
+                air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":phase}));
+            };
+            assert!(tr.has_air_work() && !tr.has_air_offer());
+            phase(tr, "connect");
+            assert!(!tr.has_air_offer());
+            phase(tr, "ask");
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            phase(tr, "connect");
+            assert!(!tr.has_air_offer());
+            phase(tr, "ask");
+            air(core, tr, json!({"event":"asked","id":"rx","sender":"iPad","peer":"fe80::2","waits":true}));
+            phase(tr, "connect");
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            air(core, tr, json!({"event":"answered","id":"rx","how":"declined"}));
+            assert!(!tr.has_air_offer() && tr.has_air_work());
+            phase(tr, "ask");
+            air(core, tr, json!({"event":"send","id":"tx","state":"sending","done":0}));
+            assert!(!tr.has_air_offer() && tr.radio_activity().0);
+        });
+    }
+
+    #[test]
     fn stopped_lyra_drops_old_radar_and_offer_but_keeps_other_protocols() {
         with_airdrop(|core, tr| {
             let id = "mlx:192.168.1.3:1234";
@@ -1795,7 +1838,7 @@ mod transfer_parity {
                 p.busy = true;
                 tr.peers.push(p);
                 tr.outgoing.insert("tx".into(), Outgoing {
-                    device:"phone".into(), items:vec!["a.txt".into()], relay_from:None,
+                    device:"phone".into(), air_offer:false, items:vec!["a.txt".into()], relay_from:None,
                     progress:0., armed:None, meter:Meter::default(),
                 });
                 let before = Instant::now();
@@ -1858,6 +1901,7 @@ mod transfer_parity {
             }
             x.outgoing.insert("job".into(), Outgoing {
                 device: "test".into(),
+                air_offer: false,
                 relay_from: Some(RelayOrigin { from: "Tablet".into(), cleanup }),
                 items, progress: 0., armed: None, meter: Meter::default(),
             });
@@ -1944,6 +1988,7 @@ mod transfer_parity {
             "job".into(),
             Outgoing {
                 device: "test".into(),
+                air_offer: false,
                 relay_from: None,
                 items: vec!["a.txt".into(), "b.txt".into()],
                 progress: 0.,

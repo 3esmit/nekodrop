@@ -407,10 +407,11 @@ impl SupervisorInner {
         if !self.visible_panels.is_empty() {
             self.last_use = now
         }
-        self.rt.air_active_until.retain(|_, until| *until > now);
+        self.rt.air_leases.retain(|_, lease| lease.until > now);
+        let air_idle = self.rt.air_leases.is_empty();
         let quick = self.config.quick_release_ondemand && self.rt.quick.is_some_and(|t| now >= t);
         if self.effective_mode() == NetMode::OnDemand
-            && self.rt.air_active_until.is_empty()
+            && air_idle
             && (quick
                 || age(now, self.last_use)
                     > seconds(self.config.idle_seconds.clamp(15, 600) as u64))
@@ -425,7 +426,12 @@ impl SupervisorInner {
             return;
         }
         self.rt.retry_channel_after.retain(|_, until| *until > now);
-        if self.automatic_channel() && self.rt.air_active_until.is_empty() && !self.mode_changing {
+        // Connection attempts keep the radio and suppress unrelated peer hops,
+        // but cannot pin a dead channel. Any established offer or transfer wins.
+        if self.automatic_channel()
+            && !self.mode_changing
+            && self.rt.air_leases.values().all(|lease| lease.connecting)
+        {
             if let Some((next, reason)) = self.recovery_channel(now) {
                 self.rt.peer = None;
                 self.rt.probing = None;
@@ -444,7 +450,7 @@ impl SupervisorInner {
                 self.queue(Work::Launch(next));
                 return;
             }
-            if let Some((peer_ch, t)) = self.rt.peer {
+            if let Some((peer_ch, t)) = self.rt.peer.filter(|_| air_idle) {
                 let ch = self.automatic_target(peer_ch);
                 if ch != self.channel
                     && !self.rt.retry_channel_after.contains_key(&ch)
