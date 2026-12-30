@@ -234,9 +234,18 @@ jobs:
         if: ${{ inputs.crates == '' }}
         shell: pwsh
         run: |
-          cargo build --manifest-path rust\Cargo.toml --locked -p nekodrop-airdrop --example upload_refusal_loopback
+          $fixture = cargo build --manifest-path rust\Cargo.toml --locked -p nekodrop-airdrop `
+              --example upload_refusal_loopback --message-format=json-render-diagnostics |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'upload_refusal_loopback' }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path rust\Cargo.toml --locked -p nekodrop-desktop -p nekodrop-gpui upload_refusal_loopback -- --ignored --nocapture
+          if (!$fixture.executable) { throw 'Missing AirDrop loopback fixture' }
+          $env:NEKODROP_TEST_AIRDROP_LOOPBACK = $fixture.executable
+          # Keep the same package set as above to reuse the compiled test binaries.
+          cargo test --manifest-path rust\Cargo.toml --locked `
+              -p nekodrop-core -p nekodrop-desktop -p nekodrop-engine `
+              -p nekodrop-gpui -p nekodrop-win-platform -p nekodrop-win-shell `
+              upload_refusal_loopback -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   rust-release-selftests:

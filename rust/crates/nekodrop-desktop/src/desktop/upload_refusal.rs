@@ -26,17 +26,13 @@ async fn next_event(
 }
 
 #[tokio::test]
-#[ignore = "build the nekodrop-airdrop upload_refusal_loopback example first (see verify.yml)"]
+#[ignore = "set NEKODROP_TEST_AIRDROP_LOOPBACK to the fixture executable (see verify.yml)"]
 async fn upload_refusal_loopback() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    fs::copy(
-        profile.join("examples/upload_refusal_loopback.exe"),
-        root.join("nekodrop-airdrop.exe"),
-    )
-    .unwrap();
+    let fixture =
+        std::env::var_os("NEKODROP_TEST_AIRDROP_LOOPBACK").expect("missing loopback fixture");
+    fs::copy(fixture, root.join("nekodrop-airdrop.exe")).unwrap();
 
     // Larger than the sender's socket budget so the first response arrives
     // during the upload even on a fast loopback connection.
