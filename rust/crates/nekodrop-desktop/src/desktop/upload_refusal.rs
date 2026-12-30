@@ -150,7 +150,10 @@ async fn upload_refusal_loopback() {
             } else {
                 let (reason, key) = match status {
                     413 | 507 => ("upload_refused", "send.notDelivered"),
-                    204 | 408 | 504 => ("unconfirmed", "send.unconfirmed"),
+                    204 | 408 | 504 => {
+                        assert_eq!(terminal["detail"], format!("final /Upload HTTP {status}"));
+                        ("unconfirmed", "send.unconfirmed")
+                    }
                     _ => unreachable!(),
                 };
                 assert_eq!(terminal["state"], "failed");

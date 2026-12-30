@@ -10,7 +10,7 @@ use tokio_rustls::TlsAcceptor;
 const IDLE: Duration = Duration::from_secs(15);
 const LIMIT: u64 = 32 * 1024 * 1024;
 
-async fn receive(listener: TcpListener, tls: TlsAcceptor) {
+async fn receive(listener: TcpListener, tls: TlsAcceptor) -> std::convert::Infallible {
     if env::args_os().any(|arg| arg == "--panic-receiver") {
         panic!("injected loopback receiver failure");
     }
@@ -111,11 +111,12 @@ fn main() -> ExitCode {
     let sender = server.spawn_blocking(move || cli::run_from_args(args));
     server.block_on(async {
         tokio::select! {
+            // Only the sender can finish normally. A simultaneous peer panic
+            // must still fail the test even when the sender is ready to quit.
             biased;
             result = receiver => {
-                // The peer runs until the sender quits. On failure the CLI
-                // can still be blocked on stdin, so don't wait for it to exit.
-                eprintln!("Loopback receiver exited unexpectedly: {result:?}");
+                // The CLI can still be blocked on stdin.
+                eprintln!("Loopback receiver exited unexpectedly: {}", result.unwrap_err());
                 std::process::exit(1);
             }
             code = sender => code.expect("loopback sender panicked"),
