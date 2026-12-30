@@ -161,6 +161,7 @@ enum AirSend {
 
 struct Outgoing {
     device: String,
+    peer_name: String,
     air: Option<AirSend>,
     relay_from: Option<RelayOrigin>,
     items: Vec<String>,
@@ -1212,15 +1213,21 @@ impl Transfers {
                         _ => AirSend::Connecting,
                     };
                 }
-                let Some(p) = self
+                let peer = self
                     .peers
                     .iter_mut()
-                    .find(|p| p.id == send.device && worker(&p.protocol) == protocol)
-                else {
-                    if terminal && send.air.is_some() {
-                        self.outgoing.remove(id);
+                    .find(|p| p.id == send.device && worker(&p.protocol) == protocol);
+                let listed = peer.is_some();
+                let mut detached;
+                let p = match peer {
+                    Some(p) => p,
+                    None if terminal && send.air.is_some() => {
+                        // Finish history without recreating a discovery target.
+                        // With no live row, keep any local relay copy.
+                        detached = PeerDevice::new(&send.device, &send.peer_name, protocol);
+                        &mut detached
                     }
-                    return Ok(false);
+                    None => return Ok(false),
                 };
                 if let Some(done) = msg["done"].as_u64().or_else(|| msg["sent"].as_u64()) {
                     if state == "sending" {
@@ -1257,9 +1264,9 @@ impl Transfers {
                         }
                     }
                     let mut batch = Vec::new();
+                    let mut outcome = None;
                     if !missed.is_empty() {
-                        self.outcomes
-                            .insert(p.id.clone(), L::f("send.partial", &[&ok.len(), &count]));
+                        outcome = Some(L::f("send.partial", &[&ok.len(), &count]));
                         p.state = "partial".into();
                         batch.extend(outgoing_records(&p.name, ok, "done", "", send.meter.done));
                         batch.extend(outgoing_records(
@@ -1285,7 +1292,7 @@ impl Transfers {
                             } else {
                                 L::t("send.failed") + &L::t(key)
                             };
-                            self.outcomes.insert(p.id.clone(), text);
+                            outcome = Some(text);
                         }
                         let status = if p.state == "sent" { "done" } else { &p.state };
                         batch.extend(outgoing_records(
@@ -1296,13 +1303,16 @@ impl Transfers {
                             send.meter.done,
                         ));
                     }
-                    let cleaned = !self.stale.contains_key(&p.id)
+                    if let Some(text) = outcome.as_ref().filter(|_| listed) {
+                        self.outcomes.insert(p.id.clone(), text.clone());
+                    }
+                    let cleaned = listed && !self.stale.contains_key(&p.id)
                         && send.relay_from.as_mut().and_then(|o| o.cleanup.take()).is_some_and(|files| {
                         core.settings().is_ok_and(|s| !s.mta_relay_keep_local
                             && files.finish(&s.effective_save_folder(), &p.state, protocol, msg))
                     });
                     // Match 3.2.0: completion is feedback, not a permanent device state.
-                    if matches!(p.state.as_str(), "sent" | "cancelled") {
+                    if listed && matches!(p.state.as_str(), "sent" | "cancelled") {
                         let ms = if p.state == "sent" { 3500 } else { 2200 };
                         self.reset_at.insert(p.id.clone(), Instant::now() + std::time::Duration::from_millis(ms));
                     }
@@ -1311,7 +1321,7 @@ impl Transfers {
                             if row.is_link() && count > 1 { L::f("send.summary", &[&row.name, &count, &(count - 1)]) }
                             else { row.name.clone() }
                         }).unwrap_or_default();
-                        let detail = || self.outcomes.get(&p.id).cloned().unwrap_or_default();
+                        let detail = || outcome.clone().unwrap_or_default();
                         match (send.relay_from, p.state.as_str()) {
                             (Some(RelayOrigin { from, .. }), state) => {
                                 let folder = core.settings().ok().map(|s| s.effective_save_folder());
@@ -1361,6 +1371,11 @@ impl Transfers {
         }
         let mut errors = vec![];
         for key in devices {
+            // A rediscovered row may no longer carry the original busy flag.
+            if self.outgoing.values().any(|job| job.air.is_some() && job.device == key) {
+                errors.push(key);
+                continue;
+            }
             if self.service_concurrent
                 && self
                     .peers
@@ -1394,6 +1409,7 @@ impl Transfers {
                         id,
                         Outgoing {
                             device: key,
+                            peer_name: p.name.clone(),
                             air: (p.protocol == "airdrop").then_some(AirSend::Connecting),
                             relay_from: relay_from.take(),
                             items: files.clone(),
@@ -1644,7 +1660,7 @@ mod transfer_parity {
         peer.state = "asking".into();
         tr.peers.push(peer);
         tr.outgoing.insert(id.into(), Outgoing {
-            device: id.into(), air: Some(AirSend::Connecting), items: vec!["a.txt".into()],
+            device: id.into(), peer_name: "Phone".into(), air: Some(AirSend::Connecting), items: vec!["a.txt".into()],
             relay_from: None, progress: 0., armed: None, meter: Meter::default(),
         });
     }
@@ -1693,6 +1709,53 @@ mod transfer_parity {
             assert!(tr.radio_activity().0 && !tr.has_air_offer());
             air(core, tr, json!({"event":"send","id":"tx","state":"failed"}));
             assert!(tr.finished() && !tr.radio_activity().0 && !tr.has_air_work());
+        });
+    }
+
+    #[test]
+    fn upload_refusal_releases_the_radio_and_records_failure_once() {
+        for listed in [true, false] {
+            with_airdrop(|core, tr| {
+                queue_air(tr, "tx");
+                air(core, tr, json!({"event":"send","id":"tx","state":"finishing"}));
+                assert!(tr.radio_activity().0);
+                if !listed {
+                    tr.peers.clear();
+                }
+                // The built-in transport translates /Upload refusal before dispatch.
+                let failed = json!({"event":"send","id":"tx","state":"failed","reason":"upload_refused"});
+                air(core, tr, failed.clone());
+                air(core, tr, failed);
+                assert!(tr.finished() && !tr.has_air_work() && !tr.radio_activity().0);
+                if listed {
+                    assert!(!tr.peers[0].busy);
+                    assert_eq!(tr.peers[0].state, "failed");
+                } else {
+                    assert!(tr.peers.is_empty() && tr.outcomes.is_empty());
+                }
+                let history = core.history();
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].status, "failed");
+                assert_eq!(history[0].error, "upload_refused");
+            });
+        }
+    }
+
+    #[test]
+    fn a_rediscovered_target_cannot_duplicate_a_live_job_or_lose_its_receipt() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            tr.peers[0] = PeerDevice::new("tx", "new name", "airdrop");
+            let duplicate = tr.send(core, vec!["b.txt".into()], vec!["tx".into()]);
+            assert_eq!(duplicate.unwrap_err(), "tx");
+            assert_eq!(tr.outgoing.len(), 1);
+            tr.peers.clear();
+            air(core, tr, json!({"event":"send","id":"tx","state":"sent","done":80}));
+            assert!(tr.finished() && tr.peers.is_empty() && tr.reset_at.is_empty());
+            let history = core.history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].peer, "Phone");
+            assert_eq!(history[0].status, "done");
         });
     }
 
@@ -1940,7 +2003,7 @@ mod transfer_parity {
                 p.busy = true;
                 tr.peers.push(p);
                 tr.outgoing.insert("tx".into(), Outgoing {
-                    device:"phone".into(), air:Some(AirSend::Connecting), items:vec!["a.txt".into()], relay_from:None,
+                    device:"phone".into(), peer_name:"phone".into(), air:Some(AirSend::Connecting), items:vec!["a.txt".into()], relay_from:None,
                     progress:0., armed:None, meter:Meter::default(),
                 });
                 let before = Instant::now();
@@ -2003,6 +2066,7 @@ mod transfer_parity {
             }
             x.outgoing.insert("job".into(), Outgoing {
                 device: "test".into(),
+                peer_name: "Phone".into(),
                 air: Some(AirSend::Connecting),
                 relay_from: Some(RelayOrigin { from: "Tablet".into(), cleanup }),
                 items, progress: 0., armed: None, meter: Meter::default(),
@@ -2090,6 +2154,7 @@ mod transfer_parity {
             "job".into(),
             Outgoing {
                 device: "test".into(),
+                peer_name: "Phone".into(),
                 air: Some(AirSend::Connecting),
                 relay_from: None,
                 items: vec!["a.txt".into(), "b.txt".into()],
