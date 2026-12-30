@@ -456,13 +456,20 @@ fn choose_region(
         .unwrap_or_default()
 }
 
-pub(crate) fn default_5ghz_social_channel(country: Option<&str>) -> i32 {
-    let cc = choose_region(country, signed_in_region, system_two_letter_region);
-    if UNII3_REGIONS.iter().any(|r| r.eq_ignore_ascii_case(&cc)) {
+/// Regional preference only. An unknown country cannot disqualify a saved
+/// channel, and the radio still decides whether it may transmit.
+pub(crate) fn known_5ghz_social_channel(country: &str) -> Option<i32> {
+    let cc = firmware_country_str(country).filter(|cc| cc.bytes().all(|b| b.is_ascii_alphabetic()))?;
+    Some(if UNII3_REGIONS.iter().any(|r| r.eq_ignore_ascii_case(cc)) {
         149
     } else {
         44
-    }
+    })
+}
+
+pub(crate) fn default_5ghz_social_channel(country: Option<&str>) -> i32 {
+    let cc = choose_region(country, signed_in_region, system_two_letter_region);
+    known_5ghz_social_channel(&cc).unwrap_or(44)
 }
 
 /// The channel `chip` actually starts on when `channel` is requested.

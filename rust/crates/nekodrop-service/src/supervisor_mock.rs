@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
 use crate::card_catalog::ChipKind;
+#[cfg(test)]
+#[path = "supervisor_channel_tests.rs"]
+mod channels;
 #[derive(Default)]
 struct Sim {
     ops: Vec<String>,
     lines: Vec<Output>,
     generation: u64,
+    awdl_generation: u64,
     radio: bool,
     awdl: bool,
     proxy: bool,
@@ -86,6 +90,20 @@ impl MockHardwareBackend {
             radio: true,
             line: line.into(),
         })
+    }
+    fn awdl_line(&self, line: &str) {
+        let mut m = self.state();
+        let generation = m.awdl_generation;
+        m.lines.push(Output {
+            generation,
+            radio: false,
+            line: line.into(),
+        })
+    }
+    fn unicast(&self, rx: u64) {
+        self.awdl_line(&format!(
+            "INFO : peers 1 | rx action 12, data {rx} (3 joined) | tx action 38, data 23 | unicast rx {rx} | sync tree"
+        ));
     }
     fn ordered(&self, ops: &[&str]) {
         let m = self.state();
@@ -356,7 +374,7 @@ impl HardwareBackend for MockHardwareBackend {
         Ok(())
     }
     fn radio_present(&self) -> Option<bool> { Some(self.state().radio) }
-    fn awdl(&self, _: i32, _: bool, _: bool, _: bool, no_rotation: bool, no_ldpc: bool, _: u64) -> Result<()> {
+    fn awdl(&self, _: i32, _: bool, _: bool, _: bool, no_rotation: bool, no_ldpc: bool, g: u64) -> Result<()> {
         if no_rotation {
             self.record("awdld -R");
         }
@@ -364,7 +382,9 @@ impl HardwareBackend for MockHardwareBackend {
             self.record("awdld -L");
         }
         self.record("awdld");
-        self.state().awdl = true;
+        let mut m = self.state();
+        m.awdl_generation = g;
+        m.awdl = true;
         Ok(())
     }
     fn stop(&self, _: ChipTraits, only: bool) -> bool {
@@ -694,20 +714,15 @@ fn rtl8851bu_disables_awdl_black_hole_rotation() {
     assert!(m.ops.iter().any(|op| op == "awdld -R"), "ops: {:?}", m.ops);
 }
 
+const MISSING_IPV6: &str = "WARN : no host interface, AWDL data will be dropped: \
+    cannot configure IPv6 on the adapter (error 1168)";
+
 /// awdld without IPv6 on awdl0: looked into once, and started again once mended (#504).
 #[cfg_attr(test, test)]
 fn awdl_ipv6_is_mended_once() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
     boot(&s, &h, t);
-    let missing = || {
-        let mut m = h.state();
-        let generation = m.generation;
-        m.lines.push(Output {
-            generation,
-            radio: false,
-            line: "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)".into(),
-        })
-    };
+    let missing = || h.awdl_line(MISSING_IPV6);
     let count = |op: &str| h.state().ops.iter().filter(|o| *o == op).count();
     let started = count("awdld");
     missing();
@@ -729,14 +744,7 @@ fn late_ipv6_repair_relaunches_once() {
     let count = || h.state().ops.iter().filter(|o| *o == "awdld").count();
     let started = count();
     s.lock().rt.ipv6_retries = 1;
-    {
-        let mut m = h.state();
-        let generation = m.generation;
-        m.lines.push(Output {
-            generation, radio: false,
-            line: "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)".into(),
-        });
-    }
+    h.awdl_line(MISSING_IPV6);
     s.tick(t + sec(1));
     h.line("ready on channel 6");
     s.tick(t + sec(2));
@@ -751,20 +759,7 @@ fn awdl_ipv6_unknown_retries_with_backoff_and_resets_on_ready() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
     h.state().ipv6_repair = Some(crate::awdl_ipv6::Ipv6::Unknown);
     boot(&s, &h, t);
-    let emit_awdl = |line: &str| {
-        let mut m = h.state();
-        let generation = m.generation;
-        m.lines.push(Output {
-            generation,
-            radio: false,
-            line: line.into(),
-        })
-    };
-    let missing = || {
-        emit_awdl(
-            "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)",
-        )
-    };
+    let missing = || h.awdl_line(MISSING_IPV6);
     let count = |op: &str| h.state().ops.iter().filter(|o| *o == op).count();
     let started = count("awdld");
 
@@ -798,7 +793,7 @@ fn awdl_ipv6_unknown_retries_with_backoff_and_resets_on_ready() {
     s.tick(t + sec(36));
     assert_eq!(count("awdld"), started + 2);
 
-    emit_awdl("14:03:04 INFO : host interface awdl0, index 47");
+    h.awdl_line("14:03:04 INFO : host interface awdl0, index 47");
     s.tick(t + sec(37));
     assert_eq!(s.lock().rt.ipv6_retries, 0);
     assert!(s.lock().rt.ipv6_retry_at.is_none());
@@ -817,15 +812,7 @@ fn awdl_ipv6_unknown_stops_after_budget_and_sets_detail() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
     h.state().ipv6_repair = Some(crate::awdl_ipv6::Ipv6::Unknown);
     boot(&s, &h, t);
-    let missing = || {
-        let mut m = h.state();
-        let generation = m.generation;
-        m.lines.push(Output {
-            generation,
-            radio: false,
-            line: "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)".into(),
-        })
-    };
+    let missing = || h.awdl_line(MISSING_IPV6);
     let count = |op: &str| h.state().ops.iter().filter(|o| *o == op).count();
     let started = count("awdld");
 
@@ -870,15 +857,7 @@ fn awdl_ipv6_off_and_bound_do_not_retry() {
         let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
         h.state().ipv6_repair = Some(state);
         boot(&s, &h, t);
-        let missing = || {
-            let mut m = h.state();
-            let generation = m.generation;
-            m.lines.push(Output {
-                generation,
-                radio: false,
-                line: "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)".into(),
-            })
-        };
+        let missing = || h.awdl_line(MISSING_IPV6);
         let count = |op: &str| h.state().ops.iter().filter(|o| *o == op).count();
         let started = count("awdld");
 
@@ -903,15 +882,7 @@ fn awdl_ipv6_pending_retry_is_cancelled_on_mode_off() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
     h.state().ipv6_repair = Some(crate::awdl_ipv6::Ipv6::Unknown);
     boot(&s, &h, t);
-    {
-        let mut m = h.state();
-        let generation = m.generation;
-        m.lines.push(Output {
-            generation,
-            radio: false,
-            line: "WARN : no host interface, AWDL data will be dropped: cannot configure IPv6 on the adapter (error 1168)".into(),
-        });
-    }
+    h.awdl_line(MISSING_IPV6);
     let count = |op: &str| h.state().ops.iter().filter(|o| *o == op).count();
     let started = count("awdld");
 
@@ -1106,7 +1077,7 @@ fn mcp_channel_trial() {
     assert_eq!(s.snapshot()["pinChannel"],0);
     assert_eq!(s.snapshot()["radioTrial"]["on"],149);
     assert_eq!(s.lock().launch_config().pin_channel,149);
-    s.on_client_disconnect(17);
+    s.on_client_disconnect_at(17, t + sec(4));
     assert_eq!(s.lock().effective_pin(),0);
 }
 #[cfg(test)]
@@ -1141,7 +1112,7 @@ fn unpinning_and_canceling_channel_trials_restore_automatic_selection() {
                 s.dispatch(17, &json!({"do":"radio-profile","card":card,"options":{"pinChannel":0}}), now);
             }
             "trial-stop" => { s.dispatch(17, &json!({"do":"radio-trial","stop":true}), now); }
-            "disconnect" => s.on_client_disconnect(17),
+            "disconnect" => s.on_client_disconnect_at(17, now),
             _ => {}
         }
         s.tick(now);
@@ -1161,9 +1132,9 @@ fn mcp_radio_trial() {
         s.dispatch(17, &req, t + sec(3));
         assert_eq!(s.lock().launch_config().high_throughput, !baseline);
         assert_eq!(s.lock().config.high_throughput, baseline);
-        s.on_client_disconnect(18);
+        s.on_client_disconnect_at(18, t + sec(4));
         assert!(s.lock().trial.is_some());
-        if disconnect { s.on_client_disconnect(17); } else { s.tick(t + sec(124)); }
+        if disconnect { s.on_client_disconnect_at(17, t + sec(5)); } else { s.tick(t + sec(124)); }
         assert_eq!(s.lock().launch_config().high_throughput, baseline);
         assert!(s.lock().trial.is_none());
     }
@@ -1479,7 +1450,7 @@ fn commands() {
     );
     send(json!({"do":"panel-visible","on":true}));
     assert!(s.lock().visible_panels.contains(&1));
-    s.on_client_disconnect(1);
+    s.on_client_disconnect_at(1, t);
     assert!(s.lock().visible_panels.is_empty());
     send(json!({"do":"wifi-disconnect"}));
     s.tick(t);
@@ -3271,7 +3242,7 @@ fn hold_radio_blocks_ondemand_wake_until_released_or_disconnected() {
     s.dispatch(9, &json!({"do":"hold-radio","on":true}), t + sec(2));
     s.tick(t + sec(2));
     assert!(!h.state().radio);
-    s.on_client_disconnect(9);
+    s.on_client_disconnect_at(9, t + sec(3));
     s.dispatch(7, &json!({"do":"wake"}), t + sec(3));
     s.tick(t + sec(3));
     assert!(h.state().radio);
@@ -3711,6 +3682,7 @@ fn mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield() {
     // Immediately after an air-drop yield (and while AirDrop traffic keeps last_use
     // fresh), the watchdog must NOT spam another scan on the next ticks.
     s.tick(t + sec(2));
+    h.unicast(0);
     s.tick(t + sec(25));
     assert!(
         !h.state().ops.iter().any(|o| o.starts_with("scan")),
@@ -3719,9 +3691,9 @@ fn mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield() {
     );
 
     // Keep AirDrop active across the 30 s window via unicast rx stats.
-    h.line("rx: 100 frames, 10 awdl, 5 addressed to us");
+    h.unicast(5);
     s.tick(t + sec(35));
-    h.line("rx: 200 frames, 20 awdl, 50 addressed to us");
+    h.unicast(50);
     s.tick(t + sec(40));
     assert!(
         !h.state().ops.iter().any(|o| o.starts_with("scan")),
@@ -4144,12 +4116,19 @@ fn guaxe54_automatic_peer_channel_skips_149_restarts_and_keeps_44_and_pins() {
         assert_eq!(s.lock().config.peer_channel, 0);
     }
 
-    // Channel 44 still triggers a normal automatic move and is learned.
+    // Start the move, but learn 44 only after this launch confirms it.
     h.line(r#"{"v":1,"event":"peer","channel":44,"country":"CN"}"#);
     s.tick(t + sec(240));
     s.tick(t + sec(260));
     assert_eq!(h.state().ops.iter().filter(|op| *op == "radio").count(), launches + 1);
     assert_eq!(h.state().last_launch.as_ref().unwrap().args[0], "44");
+    assert_eq!(s.lock().config.peer_channel, 0);
+    h.line("ready on channel 44");
+    h.line("event: peer-channel 44");
+    s.tick(t + sec(261));
+    assert_eq!(s.lock().config.peer_channel, 0);
+    h.line(r#"{"event":"stats","awdl":3,"tx_done":1}"#);
+    s.tick(t + sec(262));
     assert_eq!(s.lock().config.peer_channel, 44);
 
     // Manual pin to 149 on GUAXE54 is still honored.
@@ -4183,5 +4162,12 @@ fn guaxe54_automatic_peer_channel_skips_149_restarts_and_keeps_44_and_pins() {
     st.tick(t + sec(40));
     assert_eq!(ht.state().ops.iter().filter(|op| *op == "radio").count(), tp_launches + 1);
     assert_eq!(ht.state().last_launch.as_ref().unwrap().args[0], "149");
+    assert_eq!(st.lock().config.peer_channel, 0);
+    ht.line("ready on channel 149");
+    ht.line(r#"{"event":"stats","awdl":3,"tx_done":1}"#);
+    st.tick(t + sec(41));
+    assert_eq!(st.lock().config.peer_channel, 0);
+    ht.line("event: peer-channel 149");
+    st.tick(t + sec(42));
     assert_eq!(st.lock().config.peer_channel, 149);
 }

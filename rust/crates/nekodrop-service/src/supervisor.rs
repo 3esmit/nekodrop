@@ -6,7 +6,7 @@
 //! C# `NekoDropService` over `\\.\pipe\nekodrop`), control command handling, and radio event
 //! ingestion via `RadioControlParser`.
 
-use crate::awdl_policy::{AwdlChannelPolicy, RxDeafDetector, TxStallDetector};
+use crate::awdl_policy::{AwdlChannelPolicy, ChannelEvidence, RxDeafDetector, TxStallDetector};
 use crate::card_catalog::{builtin_profiles, AdapterCapabilities, AdapterProfile};
 use crate::config::{NetMode, ServiceConfig};
 use crate::control_parser::{parse_radio_line, requires_card_recovery, RadioControlEvent};
@@ -91,6 +91,11 @@ pub struct Output {
     pub radio: bool,
     pub line: String,
 }
+impl Output {
+    fn is_current(&self, radio: u64, awdl: u64) -> bool {
+        self.generation == if self.radio { radio } else { awdl }
+    }
+}
 /// Blocking operations run on the serialized supervisor worker, outside the state lock.
 pub trait HardwareBackend: Send + Sync {
     fn initialize(&self) -> Result<()>;
@@ -170,10 +175,18 @@ enum Work {
     Return,
     Switch(bool),
 }
+
+struct AirLease {
+    until: Instant,
+    connecting: bool,
+}
+
 struct SupervisorRuntime {
     category: category::State,
     epoch: u64,
     generation: u64,
+    // A live station can retain the radio across several awdld processes.
+    awdl_generation: u64,
     pending: Option<Work>,
     wanted: bool,
     stopping: bool,
@@ -218,7 +231,10 @@ struct SupervisorRuntime {
     stall: Option<Instant>,
     passive: Option<Instant>,
     peer: Option<(i32, Instant)>,
-    avoid5: bool,
+    evidence: ChannelEvidence,
+    probing: Option<i32>,
+    retry_channel_after: HashMap<i32, Instant>,
+    air_leases: HashMap<u64, AirLease>,
     commands: VecDeque<String>,
     known: KnownNetworks,
     net: Option<WlanNetwork>,
@@ -255,8 +271,6 @@ struct SupervisorRuntime {
     hidden: HashSet<String>,
     // None lets a pending boot scan bypass the usual disconnect delay.
     down: Option<Instant>,
-    awdl_data: Option<u64>,
-    unicast: Option<u64>,
     unhandled_at: Option<Instant>,
     unhandled_count: u64,
 }
@@ -266,6 +280,7 @@ impl SupervisorRuntime {
             epoch: 0,
             category: Default::default(),
             generation: 0,
+            awdl_generation: 0,
             pending: None,
             wanted: false,
             stopping: false,
@@ -301,7 +316,10 @@ impl SupervisorRuntime {
             stall: None,
             passive: None,
             peer: None,
-            avoid5: false,
+            evidence: ChannelEvidence::default(),
+            probing: None,
+            retry_channel_after: HashMap::new(),
+            air_leases: HashMap::new(),
             commands: VecDeque::new(),
             known,
             net: None,
@@ -334,8 +352,6 @@ impl SupervisorRuntime {
             failed: HashMap::new(),
             hidden: HashSet::new(),
             down: Some(now),
-            awdl_data: None,
-            unicast: None,
             unhandled_at: None,
             unhandled_count: 0,
         }
@@ -434,6 +450,7 @@ impl SupervisorInner {
         self.rt.ipv6_retry_at = None;
         self.rt.ipv6_in_flight = false;
         if self.rt.stopping {
+            self.rt.probing = None;
             self.rt.ipv6_retries = 0;
             self.rt.ipv6_detail = false;
         }
@@ -444,7 +461,8 @@ impl SupervisorInner {
     }
     fn reset_channel_selection(&mut self) {
         self.rt.peer = None;
-        self.rt.avoid5 = false;
+        self.rt.probing = None;
+        self.rt.retry_channel_after.clear();
         if self.effective_pin() == 0 {
             // A channel selected for a pin or trial must not override the
             // restored peer preference or regional automatic start channel.
@@ -454,22 +472,58 @@ impl SupervisorInner {
     fn default_start_channel(&self) -> i32 {
         match self.active_profile.as_ref().map(|p| p.chip) {
             Some(crate::card_catalog::ChipKind::Mt792x | crate::card_catalog::ChipKind::Mt7902)
-                if self.config.start_channel == 6 && !self.rt.avoid5 =>
+                if self.config.start_channel == 6 =>
             {
                 radio_backends::default_5ghz_social_channel(Some(&self.config.country))
             }
             _ => self.config.start_channel,
         }
     }
+    fn saved_channel(&self) -> i32 {
+        // Older versions persisted untested peer hints. A known preference
+        // for 44 outweighs a cached 149, but 44 also works in UNII-3 regions.
+        let regional = radio_backends::known_5ghz_social_channel(&self.config.country);
+        match (self.config.peer_channel, regional) {
+            (149, Some(44)) => 44,
+            (ch, _) => ch,
+        }
+    }
+    // Apply both the adapter policy and the chip's band constraints, including
+    // during hand-back when rt.card is gone but active_profile is retained.
+    fn automatic_target(&self, requested: i32) -> i32 {
+        self.active_profile.as_ref().map_or(requested, |profile| {
+            radio_backends::chip_channel_for(
+                profile.chip,
+                profile.launch_channel(requested, 0),
+                Some(&self.config.country),
+            )
+        })
+    }
     fn channel(&self) -> i32 {
+        if matches!(self.effective_pin(), 6 | 44 | 149) {
+            return self.effective_pin();
+        }
+        let now = Instant::now();
         [
-            self.effective_pin(),
             self.channel,
-            self.config.peer_channel,
+            self.saved_channel(),
             self.default_start_channel(),
+            6,
+            44,
         ]
         .into_iter()
-        .find(|c| matches!(c, 6 | 44 | 149))
+        .filter(|ch| matches!(ch, 6 | 44 | 149))
+        .find(|&ch| {
+            if self.rt.retry_channel_after.is_empty() {
+                return true;
+            }
+            // Check the channel the backend will actually use. On 5 GHz-only
+            // radios a request for 6 can resolve to the channel we just left.
+            self.rt
+                .retry_channel_after
+                .get(&self.automatic_target(ch))
+                .is_none_or(|until| *until <= now)
+        })
         .unwrap_or(6)
     }
     fn start(&mut self, restart: bool) {
@@ -492,7 +546,6 @@ impl SupervisorInner {
         self.rt.hold = false;
         self.rt.retries = 0;
         self.rt.dma_until = None;
-        self.rt.avoid5 = false;
         self.queue(Work::Launch(self.channel()))
     }
     fn allow_native_retry_once(&mut self) {
@@ -957,6 +1010,7 @@ impl Supervisor {
         self.stop_radio_inner(traits, generation, epoch, None)
     }
     fn stop_radio_inner(&self, traits: ChipTraits, generation: u64, epoch: u64, suspend: Option<Duration>) -> (bool, bool) {
+        let awdl_generation = self.lock().rt.awdl_generation;
         let had_radio = self.hw.radio_present();
         let clean = match suspend {
             Some(timeout) => self.hw.suspend(traits, timeout),
@@ -964,7 +1018,7 @@ impl Supervisor {
         };
         let mut needs_recovery = false;
         for output in self.hw.output() {
-            if output.generation != generation {
+            if !output.is_current(generation, awdl_generation) {
                 continue;
             }
             if output.radio {
@@ -1223,6 +1277,7 @@ impl Supervisor {
                 }
             }
             "client-quit" => {
+                s.rt.air_leases.remove(&id);
                 s.config.paused_after_quit = true;
                 save = true;
                 s.radio_holds.remove(&id);
@@ -1248,9 +1303,28 @@ impl Supervisor {
             "touch" => {
                 s.last_use = now;
                 s.rt.quick = None;
+                // Panel touches leave this pipe's lease alone. Older clients
+                // don't distinguish connecting from an established offer.
+                match cmd["airActive"].as_bool() {
+                    Some(true) => {
+                        let lease = AirLease {
+                            until: now + Duration::from_secs(35),
+                            connecting: cmd["airConnecting"].as_bool().unwrap_or(false),
+                        };
+                        // A pipe reports the strongest activity across its jobs.
+                        // On retry it must be able to release its own offer
+                        // immediately, without downgrading another client.
+                        s.rt.air_leases.insert(id, lease);
+                    }
+                    Some(false) => {
+                        s.rt.air_leases.remove(&id);
+                    }
+                    None => {}
+                }
                 return replies;
             }
             "transfer-done" => {
+                s.rt.air_leases.remove(&id);
                 if s.effective_mode() == NetMode::OnDemand
                     && s.state == RadioState::On
                     && s.config.quick_release_ondemand
@@ -1456,8 +1530,11 @@ impl Supervisor {
         replies
     }
     pub fn on_client_disconnect(&self, id: u64) {
+        self.on_client_disconnect_at(id, Instant::now());
+    }
+    fn on_client_disconnect_at(&self, id: u64, now: Instant) {
         let mut s = self.lock();
-        let now = Instant::now();
+        s.rt.air_leases.remove(&id);
         s.radio_holds.remove(&id);
         s.panel(id, false, now);
         if s.trial.is_some_and(|t| t.0 == id) {

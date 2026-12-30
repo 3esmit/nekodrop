@@ -533,6 +533,22 @@ impl SendWatch {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
     }
 
+    // Withdraw a dropped /Ask before the retry delay. The next attempt
+    // starts in this same phase and need not repeat the notification.
+    pub(crate) fn connecting(&self) {
+        self.reached.store(false, Ordering::Release);
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == Phase::Connect { return; }
+        *phase = Phase::Connect;
+        drop(phase);
+        self.state("asking", None, None, None);
+    }
+
+    fn awaiting_reply(&self) {
+        self.stage(Phase::Ask);
+        self.state("asking", None, None, None);
+    }
+
     fn plan(&self) -> control::Plan {
         let now = Instant::now();
         let pressure = control::pressure();
@@ -737,7 +753,7 @@ async fn offer(
     watch: &SendWatch, body: &plist::Dictionary, ask_timeout: Duration,
 ) -> Result<(Conn<TlsStream<TcpStream>>, u16, Vec<u8>, bool), DeliverError> {
     if watch.cancelled.load(Ordering::Acquire) { return Err(DeliverError::Cancelled); }
-    watch.stage(Phase::Connect);
+    watch.connecting();
     let started = Instant::now();
     let budget = watch.connect_budget();
     let stream = tokio::select! {
@@ -762,7 +778,7 @@ async fn offer(
     if let Some(r) = watch.route.get() {
         r.history.lock().unwrap_or_else(|e| e.into_inner()).sample_latency(started.elapsed(), Instant::now());
     }
-    watch.stage(Phase::Ask);
+    watch.awaiting_reply();
     let mut conn = Conn::new(stream);
     let host = format_host(address, scope);
     tokio::select! {
@@ -920,6 +936,27 @@ pub async fn deliver_urls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn asking_reports_each_verified_offer_and_withdraws_it_before_retry() {
+        let (incoming, output) = crate::engine::tests::incoming();
+        let w = SendWatch::new(incoming.events.clone(), "tx".into(), 1,
+            CertificateDer::from(vec![42]), Box::new(|| {}));
+        w.connecting();
+        for _ in 0..2 {
+            w.reached.store(true, Ordering::Release);
+            w.awaiting_reply();
+            w.connecting(); // Backoff after losing the connection.
+            assert!(!w.reached.load(Ordering::Acquire));
+            w.connecting(); // Start of the next attempt.
+        }
+        let phases: Vec<_> = String::from_utf8_lossy(&output.lock().unwrap()).lines().map(|line| {
+            let msg: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(msg["state"], "asking");
+            msg["phase"].as_str().unwrap().to_owned()
+        }).collect();
+        assert_eq!(phases, ["connect", "ask", "connect", "ask", "connect"]);
+    }
 
     #[test]
     fn upload_reuses_one_frame_without_stale_prefix_or_trailer() {
