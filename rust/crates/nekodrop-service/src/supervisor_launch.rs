@@ -328,10 +328,8 @@ impl Supervisor {
                 .filter(|_| chip_traits(c.profile.chip).station_on_awdl_channel && sta.is_some())
             {
                 n.channel
-            } else if cfg.pin_channel != 0 {
-                cfg.pin_channel
             } else {
-                requested
+                c.profile.launch_channel(requested, cfg.pin_channel)
             },
             Some(&cfg.country),
         );
@@ -356,7 +354,7 @@ impl Supervisor {
             }
             s.rt.he = launch.awdl_he80_override.unwrap_or(cfg.high_throughput);
             s.channel = ch;
-            if s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
+            if matches!(ch, 44 | 149) && s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
                 s.config.peer_channel = ch
             }
             s.started_at = now;

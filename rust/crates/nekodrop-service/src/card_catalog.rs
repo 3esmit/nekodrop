@@ -290,6 +290,20 @@ pub struct AdapterProfile {
 }
 
 impl AdapterProfile {
+    /// GUAXE54 reaches ready on 149 but was not discoverable there (#840).
+    /// Leave explicit pins and channel trials available for field testing.
+    pub fn launch_channel(&self, requested: i32, pin: i32) -> i32 {
+        if pin != 0 {
+            pin
+        } else if requested == 149 && self.bus == RadioBus::Usb
+            && self.vendor_id == "0DB0" && self.device_id == "991D"
+        {
+            6
+        } else {
+            requested
+        }
+    }
+
     /// The hardware ID Windows binds a driver to: `PCI\VEN_xxxx&DEV_yyyy` or `USB\VID_xxxx&PID_yyyy`.
     pub fn hardware_id(&self) -> String {
         hardware_id_of(self.bus, &self.vendor_id, &self.device_id)
@@ -871,6 +885,25 @@ pub fn builtin_profiles() -> Vec<AdapterProfile> {
             QUALCOMM_PROVIDERS,
             None,
         ),
+        // MSI's RTL8852cu.ndi and devourer KestrelUsbIds.h agree on C8852C.
+        // Match this single-function adapter by VID:PID, never by brand alone.
+        AdapterProfile {
+            vendor_id: "0DB0".to_string(),
+            device_id: "991D".to_string(),
+            vendor_name: "MSI".to_string(),
+            family_name: "AXE5400 (RTL8852CU, experimental)".to_string(),
+            chip: ChipKind::Rtl8852Usb,
+            capabilities: AdapterCapabilities::RTL8852_USB,
+            bus: RadioBus::Usb,
+            active: true,
+            radio_family: None,
+            proxy_inf_name: USB_PROXY_INF.to_string(),
+            proxy_service: USB_PROXY_SERVICE.to_string(),
+            proxy_provider: PROXY_PROVIDER.to_string(),
+            vendor_provider_patterns: to_string_vec(&["Micro-Star", "MSI", "Realtek"]),
+            plugin_id: None,
+            plugin_launch: None,
+        },
         // TP-Link RTL8832CU (USB, C8852C die): WinUSB, on-demand only, no register BAR (1)
         AdapterProfile {
             vendor_id: "2357".to_string(),
@@ -1485,9 +1518,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_47_active_unique_valid_profiles() {
+    fn catalog_has_48_active_unique_valid_profiles() {
         let profiles = builtin_profiles();
-        assert_eq!(profiles.len(), 47);
+        assert_eq!(profiles.len(), 48);
         assert!(profiles.iter().all(|p| p.active));
 
         let mut seen = HashSet::new();
@@ -1714,6 +1747,32 @@ mod tests {
         assert_eq!(be.capabilities.min_bar_bytes, 0x2000);
         assert!(be.capabilities.station_on_24ghz);
         assert_eq!(effective_mode(NetMode::Concurrent, &be.capabilities), NetMode::Concurrent);
+    }
+
+    #[test]
+    fn guaxe54_avoids_automatic_149_without_overriding_pins_or_other_boards() {
+        let msi = match_active(r"USB\VID_0DB0&PID_991D").unwrap();
+        let tplink = match_active(r"USB\VID_2357&PID_0150").unwrap();
+        assert_eq!(msi.launch_channel(149, 0), 6);
+        assert_eq!(msi.launch_channel(44, 0), 44);
+        assert_eq!(msi.launch_channel(6, 149), 149);
+        assert_eq!(msi.launch_channel(149, 44), 44);
+        assert_eq!(tplink.launch_channel(149, 0), 149);
+    }
+
+    #[test]
+    fn msi_axe5400_uses_on_demand_winusb() {
+        let m = match_active(r"usb\vid_0db0&pid_991d&rev_0000").unwrap();
+        assert_eq!(m.hardware_id(), r"USB\VID_0DB0&PID_991D");
+        assert_eq!(m.chip, ChipKind::Rtl8852Usb);
+        assert_eq!(m.proxy_service, "WinUSB");
+        assert_eq!(m.proxy_inf_name, "nekodrop_winusb.inf");
+        assert_eq!(effective_mode(NetMode::Concurrent, &m.capabilities), NetMode::OnDemand);
+        assert!(is_vendor_provider_match(&m, "Micro-Star INT'L CO., LTD"));
+        assert!(!is_vendor_provider_match(&m, "winairdrop project"));
+        assert!(match_active(r"USB\VID_0DB0&PID_991E").is_none());
+        assert!(match_active(r"USB\VID_0DB0&PID_991D0").is_none());
+        assert!(match_active(r"PCI\VEN_0DB0&DEV_991D").is_none());
     }
 
     #[test]
