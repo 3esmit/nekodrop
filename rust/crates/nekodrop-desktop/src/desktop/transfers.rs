@@ -1279,13 +1279,7 @@ impl Transfers {
                     } else {
                         let reason = field(msg, "reason");
                         if p.state == "failed" {
-                            // This worker also calls ambiguous final HTTP replies
-                            // refused. Only an early rejection proves non-delivery.
-                            let key = if reason == "upload_refused" && msg["phase"] != "upload" {
-                                "send.unconfirmed"
-                            } else {
-                                nekodrop_core::media_and_folders::SendRules::failure_status_key(reason)
-                            };
+                            let key = nekodrop_core::media_and_folders::SendRules::failure_status_key(reason);
                             let text = if key == "send.genericFailure" {
                                 if reason.is_empty() {
                                     L::t("send.failedTitle")
@@ -1750,20 +1744,17 @@ mod transfer_parity {
 
     #[test]
     fn upload_refusal_distinguishes_an_early_rejection_from_a_missing_receipt() {
-        for (phase, key) in [
-            ("upload", "send.notDelivered"),
-            ("receipt", "send.unconfirmed"),
-            ("", "send.unconfirmed"),
+        for (reason, phase, key) in [
+            ("upload_refused", "upload", "send.notDelivered"),
+            ("upload_refused", "receipt", "send.notDelivered"),
+            ("unconfirmed", "receipt", "send.unconfirmed"),
         ] {
             with_airdrop(|core, tr| {
                 queue_air(tr, "tx");
-                let mut event = json!({"event":"send","id":"tx","state":"failed","reason":"upload_refused"});
-                if !phase.is_empty() {
-                    event["phase"] = json!(phase);
-                }
+                let event = json!({"event":"send","id":"tx","state":"failed","reason":reason,"phase":phase});
                 air(core, tr, event);
                 assert_eq!(tr.outcomes["tx"], L::t("send.failed") + &L::t(key));
-                assert_eq!(core.history()[0].error, "upload_refused");
+                assert_eq!(core.history()[0].error, reason);
                 assert!(tr.finished() && !tr.has_air_work());
             });
         }
