@@ -230,6 +230,7 @@
 | **UGREEN** | `aicradio` | AIC8800DC · USB<br><sub>A69C:88DE</sub> | По запросу · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 | **Intel** | `iwmradio` | AC 9560 · Jefferson Peak<br><sub>8086:A370</sub> | Одновременно / По запросу 🧪 | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>[#653](https://github.com/zheznanohana/nekodrop/issues/653) [#659](https://github.com/zheznanohana/nekodrop/issues/659) [#799](https://github.com/zheznanohana/nekodrop/issues/799) [#809](https://github.com/zheznanohana/nekodrop/issues/809) [#815](https://github.com/zheznanohana/nekodrop/issues/815)</sub> |
 | **Intel** | `iwmradio` | AC 9260 · Thunder Peak<br><sub>8086:2526</sub> | По запросу | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>[#777](https://github.com/zheznanohana/nekodrop/issues/777)</sub> |
+| **Intel** | `iwmradio` | AC 8265 · 8000 family<br><sub>8086:24FD</sub> | По запросу | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · 80001EAC</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#743](https://github.com/zheznanohana/nekodrop/issues/743)</sub> |
 

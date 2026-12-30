@@ -167,6 +167,12 @@ impl AdapterCapabilities {
         supports_concurrent_wifi: false,
         ..Self::IWM
     };
+    /// Intel Wireless-AC 8265 (8086:24FD): 8000-family API 36 and legacy RX,
+    /// so it uses the iwmradio backend but stays on-demand pending hardware validation.
+    pub const IWM_8265: Self = Self {
+        supports_concurrent_wifi: false,
+        ..Self::IWM
+    };
     pub const RTL8852: Self = Self {
         supports_concurrent_wifi: false,
         supports_fast_send: false,
@@ -673,6 +679,18 @@ pub fn builtin_profiles() -> Vec<AdapterProfile> {
             "Wireless-AC 9260 (9000, experimental)",
             ChipKind::Iwm,
             AdapterCapabilities::IWM_9260,
+            INTEL_PROVIDERS,
+            None,
+        ),
+        // 8265 is 8000-family/API 36, not the 9000-family 9560/9260 profile.
+        // The backend has a separate firmware and legacy RX path; keep it on-demand.
+        pcie(
+            "8086",
+            "24FD",
+            "Intel",
+            "Wireless-AC 8265 (8000, experimental)",
+            ChipKind::Iwm,
+            AdapterCapabilities::IWM_8265,
             INTEL_PROVIDERS,
             None,
         ),
@@ -1490,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn iwm_9560_is_an_active_concurrent_profile() {
+    fn iwm_profiles_use_family_specific_modes() {
         let id = r"PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10\3&11583659&0&A3";
         let p = match_active(id).expect("8086:A370 must be active");
         assert_eq!(p.hardware_id(), r"PCI\VEN_8086&DEV_A370");
@@ -1515,12 +1533,21 @@ mod tests {
         assert!(!p.capabilities.supports_concurrent_wifi);
         assert_eq!(effective_mode(NetMode::Concurrent, &p.capabilities), NetMode::OnDemand);
         assert!(match_active(r"PCI\VEN_8086&DEV_25260").is_none());
+
+        let p = match_active(r"PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1")
+            .expect("8086:24FD must be active");
+        assert_eq!(p.hardware_id(), r"PCI\VEN_8086&DEV_24FD");
+        assert_eq!(p.family_name, "Wireless-AC 8265 (8000, experimental)");
+        assert_eq!((p.chip, p.capabilities.clone()), (ChipKind::Iwm, AdapterCapabilities::IWM_8265));
+        assert!(!p.capabilities.supports_concurrent_wifi);
+        assert_eq!(effective_mode(NetMode::Concurrent, &p.capabilities), NetMode::OnDemand);
+        assert!(match_active(r"PCI\VEN_8086&DEV_24FD0").is_none());
     }
 
     #[test]
     fn catalog_has_48_active_unique_valid_profiles() {
         let profiles = builtin_profiles();
-        assert_eq!(profiles.len(), 48);
+        assert_eq!(profiles.len(), 49);
         assert!(profiles.iter().all(|p| p.active));
 
         let mut seen = HashSet::new();

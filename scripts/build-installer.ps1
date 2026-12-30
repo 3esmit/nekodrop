@@ -1,6 +1,6 @@
 # Builds every part of nekodrop, stages it in build\stage, and makes
 # build\nekodrop-<version>-setup.exe with Inno Setup 6 (or a zip without it).
-#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-iwm.exe (Intel 9560),
+#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-iwm.exe (Intel 8265/9260/9560),
 #             nekodrop-radio-rtl.exe (RTL8852CE), nekodrop-radio-rtw89.exe (RTL8922AE) + Realtek firmware,
 #             nekodrop-radio-mt.exe (MT7902) + nekodrop-radio-mtk.exe (MT7922/MT7921/MT7920) + MediaTek firmware
 #   awdl\     awdld.exe (winawdl's AWDL daemon, OWL) + wintun.dll
@@ -64,11 +64,12 @@ if ($Offline -or $wpf -or $BundleFirmware) {
   Copy-Item "$rtw89Build\firmware\rtw8922a_fw*.bin" "$stage\radio\firmware\"
 }
 
-'radio (Intel Wireless-AC 9560 / iwm)'
+'radio (Intel Wireless-AC 8265 / 9260 / 9560)'
 $iwmBuild = "$repo\build\iwmradio"
 Copy-Item "$iwmBuild\nekodrop-radio-iwm.exe" "$stage\radio\"
 if ($Offline -or $wpf -or $BundleFirmware) {
-  Copy-Item "$iwmBuild\firmware\iwlwifi-9*.ucode" "$stage\radio\firmware\"
+  Copy-Item "$iwmBuild\firmware\iwlwifi-*.ucode" "$stage\radio\firmware\"
+  Copy-Item "$iwmBuild\firmware\LICENCE.iwlwifi_firmware" "$stage\radio\firmware\"
 }
 
 'radio (Qualcomm WCN7850)'

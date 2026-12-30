@@ -41,6 +41,7 @@ nekodrop drives the Wi-Fi chip directly from user mode so Windows can speak Appl
 | Intel Wi-Fi 6E AX211 (Panther Lake CNVi) | `E440` (subsystem `0094`) | linux-firmware `sc-a0-gf-a0-100`, MLD | Concurrent & On-Demand | 🧪 Experimental |
 | Intel AC 9560 (`A370`) | `A370` | `iwmradio` | Concurrent (experimental) & On-Demand | Platinum · A370 only. On v3.7.3 at router channel 149, concurrent mode moved the same 1.28 GB file both ways (iPad→PC 34.8 MiB/s, PC→iPad 21.8 MiB/s) with Wi‑Fi connected throughout (12–13 ms ping); switching back restored Wi‑Fi in ~21 s with working Internet (90 s idle on-demand hand-back rejoined in ~15 s). v3.8.1 Preview adds cross-channel operation, tested both ways with a 628 MB file on Wi-Fi channel 40 and AirDrop channel 44. [#809](../../../pull/809) [#815](../../../pull/815) |
 | Intel AC 9260 (`2526`) | `2526` | `iwmradio` | On demand | 🧪 Experimental |
+| Intel AC 8265 (`24FD`) | `24FD` | `iwmradio` (8000 family, API 36) | On demand only | 🧪 Backend and firmware are wired, but no 8265 hardware bring-up, two-way AirDrop, or Wi-Fi hand-back has been verified; keep experimental until Stage 3 testing. |
 | 8th–9th gen Intel 9560 (`9DF0`) | `9DF0` | `iwm` legacy FH DMA | — | ❌ Not supported |
 
 ---

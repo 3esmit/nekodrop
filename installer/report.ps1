@@ -55,7 +55,7 @@ $WifiChips = @{
   '8086:24FB' = @('intel-old', 'Intel Wireless-AC 3168')
   '8086:24F3' = @('intel-old', 'Intel Wireless-AC 8260')
   '8086:24F4' = @('intel-old', 'Intel Wireless-AC 8260')
-  '8086:24FD' = @('intel-old', 'Intel Wireless-AC 8265')
+  '8086:24FD' = @('supported-iwm', 'Intel Wireless-AC 8265 (8000, experimental)')
   '8086:2526' = @('supported-iwm', 'Intel Wireless-AC 9260 (9000, experimental)')
   '8086:9DF0' = @('intel-old', 'Intel Wireless-AC 9560 (8th/9th gen Core)')
   '8086:A370' = @('supported-iwm', 'Intel Wireless-AC 9560 (9000, experimental)')
@@ -132,7 +132,7 @@ $WifiChips = @{
 # kind -> what the report says, and a hint for the reader (may be empty).
 $WifiKinds = @{
   'supported'     = @('supported by nekodrop', '')
-  'supported-iwm' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in Intel 9000-series iwm backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. The AC 9560 can also join Wi-Fi beside AirDrop when the router is on channel 44, 149 or 6. Please post a diagnostic report in an issue whether it works or not.')
+  'supported-iwm' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in Intel 8000/9000-series iwm backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. The AC 9560 can also join Wi-Fi beside AirDrop when the router is on channel 44, 149 or 6. The AC 8265 path is not yet verified on hardware; please post a diagnostic report in an issue whether it works or not.')
   'lan-share-only' = @('not supported for AirDrop; LAN-share-only mode is available', 'Keep the Windows Wi-Fi driver. Xiaomi HyperOS Share uses the normal LAN; nekodrop must not take over this card.')
   'supported-mtk' = @('supported by nekodrop (5 GHz Wi-Fi beside AirDrop, or on-demand; built-in MediaTek backend)', 'Joins 5 GHz Wi-Fi beside AirDrop, or runs on demand while Windows keeps Wi-Fi.')
   'supported-mt7925' = @('supported by nekodrop (5 GHz Wi-Fi beside AirDrop, or on-demand; built-in MediaTek MT7925 backend)', 'Joins 5 GHz Wi-Fi beside AirDrop, or runs on demand while Windows keeps Wi-Fi.')
@@ -583,7 +583,7 @@ if ($SelfTest) {
     @('PCI\VEN_8086&DEV_7740&SUBSYS_00E48086&REV_00\3&1', 'intel-be-exp', 'Intel BE201 (Wi-Fi 7, CNVi)', 'Intel(R) Wi-Fi 7 BE201 320MHz'),
     @('PCI\VEN_8086&DEV_7740&SUBSYS_00E48086&REV_00\3&1', 'intel-be-exp', 'Intel BE201 (Wi-Fi 7, CNVi)', 'Intel Wi-Fi user-space register proxy (nekodrop)'),
     @('PCI\VEN_8086&DEV_7740&SUBSYS_01108086&REV_00\3&1', 'intel-be', 'Intel Wi-Fi 7 (CNVi, 8086:7740)', 'Intel(R) Wi-Fi 7 BE211 320MHz'),
-    @('PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1', 'intel-old', 'Intel Wireless-AC 8265'),
+    @('PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1', 'supported-iwm', 'Intel Wireless-AC 8265 (8000, experimental)'),
     @('PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10\3&11583659&0&A3', 'supported-iwm', 'Intel Wireless-AC 9560 (9000, experimental)'),
     @('PCI\VEN_8086&DEV_2526&SUBSYS_40108086&REV_29\4&1', 'supported-iwm', 'Intel Wireless-AC 9260 (9000, experimental)'),
     @('pci\ven_8086&dev_a370&subsys_00348086', 'supported-iwm', 'Intel Wireless-AC 9560 (9000, experimental)'),
@@ -673,6 +673,9 @@ if ($SelfTest) {
   if ($rtw89Card.Status -notmatch 'on-demand' -or $rtw89Card.Status -notmatch 'RTL8922AE') { $fail += "10EC:8922 status missing on-demand/RTL8922AE: $($rtw89Card.Status)" }
   $iwmCard = Classify-WifiCard 'PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10\3&1'
   if ($iwmCard.Status -notmatch 'on-demand' -or $iwmCard.Status -notmatch 'experimental') { $fail += "8086:A370 status missing on-demand/experimental: $($iwmCard.Status)" }
+  $iwm8265Card = Classify-WifiCard 'PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1'
+  if ($iwm8265Card.Status -notmatch 'on-demand' -or $iwm8265Card.Status -notmatch 'experimental' -or
+      $iwm8265Card.Chip -notmatch '8265') { $fail += "8086:24FD status missing on-demand/experimental: $($iwm8265Card.Status)" }
   $qcaCard = Classify-WifiCard 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01\4&1'
   if ($qcaCard.Status -notmatch 'on-demand' -or $qcaCard.Status -notmatch 'WCN7850') { $fail += "17CB:1107 status missing on-demand/WCN7850: $($qcaCard.Status)" }
   $qcaVerified = [pscustomobject]@{ InstanceId = 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01\4&1'; FriendlyName = 'Qualcomm FastConnect 7800' }
