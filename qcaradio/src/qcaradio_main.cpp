@@ -429,7 +429,7 @@ int main(int argc, char **argv) {
   qca::RxProbeConfig rx_cfg;
   qca::PipeDaemonConfig serve_cfg;
   uint32_t bdf_chunk = 0;
-  qca::AlignPolicy mem_align = qca::AlignPolicy::Align64K;
+  qca::AlignPolicy mem_align = qca::AlignPolicy::AlignAuto;
   std::string fw_dir;
   std::string instance_id;
   int start_idx = 1;
@@ -451,7 +451,7 @@ int main(int argc, char **argv) {
     keep_bhie = true;
     run_serve_flag = true;
     run_wmi_init = true;
-    mem_align = qca::AlignPolicy::Align64K;
+    mem_align = qca::AlignPolicy::AlignAuto;
     serve_cfg.channel = static_cast<uint16_t>(ch);
     serve_cfg.vdev_sta_tdls = true;
     serve_cfg.dp_tx = true;
@@ -584,7 +584,8 @@ int main(int argc, char **argv) {
       bdf_chunk = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     } else if (std::strcmp(argv[i], "--mem-align") == 0 && i + 1 < argc) {
       const char *m = argv[++i];
-      if (std::strcmp(m, "4k") == 0) mem_align = qca::AlignPolicy::Align4K;
+      if (std::strcmp(m, "auto") == 0) mem_align = qca::AlignPolicy::AlignAuto;
+      else if (std::strcmp(m, "4k") == 0) mem_align = qca::AlignPolicy::Align4K;
       else if (std::strcmp(m, "64k") == 0) mem_align = qca::AlignPolicy::Align64K;
       else if (std::strcmp(m, "pow2") == 0) mem_align = qca::AlignPolicy::AlignPow2;
       else { std::fprintf(stderr, "invalid --mem-align: %s\n", m); return 2; }
@@ -601,7 +602,7 @@ int main(int argc, char **argv) {
                   "[--instance <pnp_instance_id>] [--fw-dir <dir>]\n"
                   "       nekodrop-radio-qca [--status] [--probe-dma] [--probe-hw|--bringup "
                   "--allow-hw-probe [--instance <pnp_instance_id>] [--fw-dir <dir>] "
-                  "[--stop-after-fw-ready] [--mem-align 4k|64k|pow2] [--skip-caldb]]\n");
+                  "[--stop-after-fw-ready] [--mem-align auto|4k|64k|pow2] [--skip-caldb]]\n");
       return 0;
     } else {
       std::fprintf(stderr, "unknown option: %s\n", argv[i]);

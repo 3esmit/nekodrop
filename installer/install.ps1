@@ -159,8 +159,8 @@ $WifiKinds = @{
   'supported-mt7927' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in MediaTek MT7927 backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Please post a diagnostic report in an issue whether it works or not.')
   'supported-rtl' = @('supported by nekodrop (on-demand AirDrop, built-in Realtek devourer backend: RTL8821CE/RTL8822CE/RTL8852BE/RTL8852CE)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
   'supported-rtw89' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8922AE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
-  'supported-qca' = @('supported by nekodrop (on-demand AirDrop, built-in Qualcomm WCN7850 backend; boards E0F7105B and 80001EAC)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Uses the exact BDF of the board (subsystem 105b:e0f7, or 1eac:8000, experimental; qmi-chip-id=2,qmi-board-id=255), never a generic one.')
-  'qcom-unverified' = @('not supported: unverified Qualcomm WCN7850 OEM board (keeping qcwlan)', 'Automatic takeover is currently restricted to subsystems E0F7105B and 80001EAC. Keep Qualcomm qcwlan in place on other OEM boards until an exact BDF and hand-back are verified.')
+  'supported-qca' = @('supported by nekodrop (on-demand AirDrop, built-in Qualcomm WCN7850 backend; boards E0F7105B, 80001EAC and E0E617AA)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Uses the exact BDF of the board (subsystem 105b:e0f7, 1eac:8000 or 17aa:e0e6, experimental; qmi-chip-id=2,qmi-board-id=255), never a generic one.')
+  'qcom-unverified' = @('not supported: unverified Qualcomm WCN7850 OEM board (keeping qcwlan)', 'Automatic takeover is currently restricted to subsystems E0F7105B, 80001EAC and E0E617AA. Keep Qualcomm qcwlan in place on other OEM boards until an exact BDF and hand-back are verified.')
   'supported-rtl-usb' = @('supported by nekodrop (on-demand AirDrop, USB WinUSB backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the adapter only during AirDrop transfers.')
   'supported-aic-usb' = @('supported by nekodrop (experimental, on-demand AirDrop, 2.4 GHz channel 6; USB WinUSB backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the adapter only during AirDrop transfers.')
   'intel-fw'      = @('not supported: its firmware is not shipped upstream', 'nekodrop runs the Intel cards whose firmware ForbiddenItlwm ships (API 68); this one has none there.')
@@ -222,6 +222,7 @@ function Classify-WifiCard([string]$InstanceId, [string]$FriendlyName = '') {
     elseif ($vendor -eq '17CB' -and $device -eq '1107') {
       if ($id -match '^PCI\\VEN_17CB&DEV_1107&SUBSYS_E0F7105B(?=&|\\|$)') { $kind = 'supported-qca'; $chip = 'Qualcomm WCN7850 (FastConnect 7800, E0F7105B)' }
       elseif ($id -match '^PCI\\VEN_17CB&DEV_1107&SUBSYS_80001EAC(?=&|\\|$)') { $kind = 'supported-qca'; $chip = 'Qualcomm WCN7850 (FastConnect 7800, 80001EAC, experimental)' }
+      elseif ($id -match '^PCI\\VEN_17CB&DEV_1107&SUBSYS_E0E617AA(?=&|\\|$)') { $kind = 'supported-qca'; $chip = 'Qualcomm WCN7850 (FastConnect 7800, E0E617AA, experimental)' }
       else { $kind = 'qcom-unverified'; $chip = 'Qualcomm WCN7850 (unverified OEM board)' }
     }
     elseif (Test-UnportedBe211 $id $FriendlyName) { $kind = 'intel-be211'; $chip = 'Intel BE211 (Wi-Fi 7, CNVi)' }
@@ -254,7 +255,7 @@ function Test-KnownWifiId([string]$InstanceId) {
 # The supported-card check: exact Intel, Realtek, MediaTek and TP-Link USB IDs,
 # with a 4-hex boundary so a 5-digit device ID (e.g. DEV_43F01, DEV_C8520 or
 # PID_01500) can never match.
-$SupportedCardPattern = '^(?:PCI\\(?:VEN_8086&DEV_(' + ($SupportedIntelIds -join '|') + ')|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_2526|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922|VEN_17CB&DEV_1107&SUBSYS_(?:E0F7105B|80001EAC))|USB\\(?:VID_0DB0&PID_991D|VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811|VID_0BDA&PID_B851|VID_A69C&PID_88DE))(?=&|\\|$)'
+$SupportedCardPattern = '^(?:PCI\\(?:VEN_8086&DEV_(' + ($SupportedIntelIds -join '|') + ')|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_2526|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922|VEN_17CB&DEV_1107&SUBSYS_(?:E0F7105B|80001EAC|E0E617AA))|USB\\(?:VID_0DB0&PID_991D|VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811|VID_0BDA&PID_B851|VID_A69C&PID_88DE))(?=&|\\|$)'
 # 8086:7740 is the Arrow Lake CNVi slot. Which radio module sits on it (AX203
 # HR, AX211 GF, BE201/BE211 Wi-Fi 7) the radio only reads at bring-up, so the
 # card failed there with "unsupported card: Bz with RF type ..." (#30). Intel's
@@ -1124,7 +1125,7 @@ if ($SelfTest) {
   function Ascii([string]$s) { return ("$s" -cmatch '^[\x09\x0A\x0D\x20-\x7E]*$') }
 
   # Exact supported IDs with a 4-hex boundary.
-  if ($SupportedCardPattern -ne '^(?:PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|E440)|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_2526|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922|VEN_17CB&DEV_1107&SUBSYS_(?:E0F7105B|80001EAC))|USB\\(?:VID_0DB0&PID_991D|VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811|VID_0BDA&PID_B851|VID_A69C&PID_88DE))(?=&|\\|$)') {
+  if ($SupportedCardPattern -ne '^(?:PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|E440)|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_2526|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922|VEN_17CB&DEV_1107&SUBSYS_(?:E0F7105B|80001EAC|E0E617AA))|USB\\(?:VID_0DB0&PID_991D|VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811|VID_0BDA&PID_B851|VID_A69C&PID_88DE))(?=&|\\|$)') {
     $fail += "supported-card pattern changed: $SupportedCardPattern"
   }
   foreach ($mtkDev in '7902', '7920', '7961', '0608', '7922', '0616') {
@@ -1704,8 +1705,15 @@ if ($SelfTest) {
       (Classify-WifiCard $qca1Eac.InstanceId $qca1Eac.FriendlyName).Kind -ne 'supported-qca') {
     $fail += 'Qualcomm WCN7850 80001EAC must be AirDrop-supported (supported-qca)'
   }
+  $qca17Aa = Dev 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA&REV_01' 'Qualcomm FastConnect 7800'
+  $qca17AaPlan = Get-RadioPlan @($qca17Aa)
+  if ($qca17AaPlan.LanOnly -or $qca17AaPlan.Cards.Count -ne 1 -or
+      (Classify-WifiCard $qca17Aa.InstanceId $qca17Aa.FriendlyName).Kind -ne 'supported-qca') {
+    $fail += 'Qualcomm WCN7850 E0E617AA must be AirDrop-supported (supported-qca)'
+  }
   foreach ($qcaUnknown in (Dev 'PCI\VEN_17CB&DEV_1107&SUBSYS_12341028&REV_01' 'Qualcomm FastConnect 7800'),
                           (Dev 'PCI\VEN_17CB&DEV_1107&SUBSYS_80011EAC&REV_01' 'Qualcomm FastConnect 7800'),
+                          (Dev 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0E717AA&REV_01' 'Qualcomm FastConnect 7800'),
                           (Dev 'PCI\VEN_17CB&DEV_1107' 'Qualcomm FastConnect 7800')) {
     if (-not (Get-RadioPlan @($qcaUnknown)).LanOnly -or
         (Classify-WifiCard $qcaUnknown.InstanceId $qcaUnknown.FriendlyName).Kind -ne 'qcom-unverified') {

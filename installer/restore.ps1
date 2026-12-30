@@ -36,7 +36,7 @@ $KnownUsbCatalogIds = @('A69C:88DE', '0DB0:991D', '2357:0150', '0BDA:C820', '0BD
 # and rust/crates/nekodrop-service/src/card_catalog.rs). Devices already bound
 # to nekodrop's proxy are always restored regardless of subsystem.
 $VerifiedSubsysCatalogIds = @{
-  '17CB:1107' = @('E0F7105B', '80001EAC')
+  '17CB:1107' = @('E0F7105B', '80001EAC', 'E0E617AA')
 }
 # Composite USB adapters whose Wi-Fi function is a specific interface (matching
 # driver/winusb/nekodrop_winusb.inf). Keeps Bluetooth / composite parent nodes
@@ -600,6 +600,13 @@ if ($SelfTest) {
   $wcn1EacSibling = 'PCI\VEN_17CB&DEV_1107&SUBSYS_80011EAC&REV_01\6&1'
   if ($null -ne (Resolve-RestoreTargetDevice @((Dev $wcn1EacSibling 'qcwlan' 'oem28.inf' 'Qualcomm Technologies, Inc.')) @())) {
     $fail += 'unlisted 17CB:1107 board 80011EAC was selected for restore'
+  }
+  $wcn17AaId = 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA&REV_01\6&1'
+  $picked17Aa = Resolve-RestoreTargetDevice @((Dev $wcn17AaId 'qcwlan' 'oem95.inf' 'Qualcomm Communications Inc.')) @()
+  if (-not $picked17Aa -or $picked17Aa.InstanceId -ne $wcn17AaId) { $fail += '17CB:1107 board E0E617AA not selected for restore' }
+  $wcn17AaSibling = 'PCI\VEN_17CB&DEV_1107&SUBSYS_E0E717AA&REV_01\6&1'
+  if ($null -ne (Resolve-RestoreTargetDevice @((Dev $wcn17AaSibling 'qcwlan' 'oem95.inf' 'Qualcomm Communications Inc.')) @())) {
+    $fail += 'unlisted 17CB:1107 board E0E717AA was selected for restore'
   }
   foreach ($d in $SupportedIntelIds) {
     $id = "PCI\VEN_8086&DEV_$d&SUBSYS_00748086&REV_00\3&11583659&0&A3"

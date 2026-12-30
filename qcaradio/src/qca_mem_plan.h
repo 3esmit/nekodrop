@@ -22,8 +22,9 @@ namespace qca {
 
 enum class AlignPolicy {
   Align4K,   /* PAGE_SIZE (diagnostic comparison when <4 GiB is fragmented) */
-  Align64K,  /* Linux ath12k qmi.c */
-  AlignPow2, /* OpenBSD qwz(4): align base to power-of-2 >= segment size */
+  Align64K,  /* Strict 64 KiB alignment (diagnostic / explicit override) */
+  AlignPow2, /* OpenBSD qwz(4): align every segment base to power-of-2 >= size */
+  AlignAuto, /* Default: power-of-2 for > 512 KiB segments, 64 KiB for <= 512 KiB chunks */
 };
 
 enum class MemPlanStatus {

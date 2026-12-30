@@ -250,11 +250,32 @@ void test_wlfw_memory_plan_and_delayed_retry() {
   assert((r_pow2.segments[0].address & ((8u << 20) - 1u)) == 0u);
   assert(r_pow2.total_allocated_bytes == 7012352u + 65536u);
 
-  /* 2. Fragmented host: max contiguous run is 512 KiB -> triggers ath12k DelayedRetry. */
+  /* 1b. Under default AlignAuto on an unfragmented host, >512 KiB segments require
+   * power-of-2 alignment (8 MiB for 7 MiB) so WCN7850 does not SYSERR on Round 1, while
+   * <=512 KiB segments keep 64 KiB alignment. Explicit Align64K stays strictly 64 KiB. */
+  FakeContigAlloc ample_auto;
+  ample_auto.next_pa = 0x10010000u; /* 64 KiB aligned, NOT 8 MiB aligned */
+  auto r_auto_big =
+      qca::plan_wlfw_memory(big_req, ample_auto, qca::AlignPolicy::AlignAuto, qca::kDma32Limit,
+                            true, false);
+  assert(r_auto_big.status == qca::MemPlanStatus::Ready);
+  assert((r_auto_big.segments[0].address & ((8u << 20) - 1u)) == 0u);
+  assert((r_auto_big.segments[1].address & 0xFFFFu) == 0u);
+
+  FakeContigAlloc ample64k;
+  ample64k.next_pa = 0x10010000u; /* 64 KiB aligned, NOT 8 MiB aligned */
+  auto r_64k_big =
+      qca::plan_wlfw_memory(big_req, ample64k, qca::AlignPolicy::Align64K, qca::kDma32Limit, false,
+                            false);
+  assert(r_64k_big.status == qca::MemPlanStatus::Ready);
+  assert(r_64k_big.segments[0].address == 0x10010000u);
+  assert((r_64k_big.segments[1].address & 0xFFFFu) == 0u);
+
+  /* 2. Fragmented host under AlignAuto: max contiguous run is 512 KiB -> DelayedRetry. */
   FakeContigAlloc frag;
   frag.max_chunk = qca::kDelayedMemChunkLimit;
   auto r_delay =
-      qca::plan_wlfw_memory(big_req, frag, qca::AlignPolicy::Align64K, qca::kDma32Limit, true,
+      qca::plan_wlfw_memory(big_req, frag, qca::AlignPolicy::AlignAuto, qca::kDma32Limit, true,
                             false);
   assert(r_delay.status == qca::MemPlanStatus::DelayedRetry);
   assert(frag.release_calls == 1);
@@ -889,16 +910,23 @@ void test_stage3_e2e_simulation(const std::string &fw_dir) {
   assert(!qca::is_verified_board(0x1028u, 0x1234u));
   assert(!qca::is_verified_board(0x17CBu, 0x1107u));
   assert(!qca::is_verified_board(0x0000u, 0x0000u));
-  /* 1EAC:8000 is listed; its siblings and mixed vendor/device pairs are not. */
+  /* 1EAC:8000 and 17AA:E0E6 are listed; siblings and mixed vendor/device pairs are not. */
   assert(qca::is_verified_board(0x1EACu, 0x8000u));
   assert(!qca::is_verified_board(0x1EACu, 0x8001u));
   assert(!qca::is_verified_board(0x1EACu, 0xE0F7u));
   assert(!qca::is_verified_board(0x105Bu, 0x8000u));
+  assert(qca::is_verified_board(0x17AAu, 0xE0E6u));
+  assert(!qca::is_verified_board(0x17AAu, 0xE0E7u));
+  assert(!qca::is_verified_board(0x17AAu, 0xE0F7u));
+  assert(!qca::is_verified_board(0x105Bu, 0xE0E6u));
   assert(qca::format_board_name(0x105Bu, 0xE0F7u, 2u, 255u) ==
          "bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0f7,"
          "qmi-chip-id=2,qmi-board-id=255");
   assert(qca::format_board_name(0x1EACu, 0x8000u, 2u, 255u) ==
          "bus=pci,vendor=17cb,device=1107,subsystem-vendor=1eac,subsystem-device=8000,"
+         "qmi-chip-id=2,qmi-board-id=255");
+  assert(qca::format_board_name(0x17AAu, 0xE0E6u, 2u, 255u) ==
+         "bus=pci,vendor=17cb,device=1107,subsystem-vendor=17aa,subsystem-device=e0e6,"
          "qmi-chip-id=2,qmi-board-id=255");
 
   qca::FirmwareBundle fw_with_generic = fw;

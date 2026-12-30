@@ -30,12 +30,14 @@ const AX201_SOF_HR_ID: &str = r"PCI\VEN_8086&DEV_7AF0&SUBSYS_00748086";
 const AX201_SOF_HR_7A70_ID: &str = r"PCI\VEN_8086&DEV_7A70&SUBSYS_00748086";
 const E440_GF_SUBSYS_ID: &str = r"PCI\VEN_8086&DEV_E440&SUBSYS_00948086";
 /// Qualcomm WCN7850 boards allowed for automatic takeover, each with an exact BDF
-/// in linux-firmware's board-2.bin: `105B:E0F7` (MSI MS-7E59 / NCM865) and
-/// `1EAC:8000` (ASUS TUF GAMING B650M-E, experimental). Other OEM boards stay on
+/// in linux-firmware's board-2.bin: `105B:E0F7` (MSI MS-7E59 / NCM865),
+/// `1EAC:8000` (ASUS TUF GAMING B650M-E, experimental), and
+/// `17AA:E0E6` (Lenovo ThinkPad T14s Gen 6 / NCM825, experimental). Other OEM boards stay on
 /// qcwlan until they have an exact BDF and qcwlan restore results.
-pub const WCN7850_VERIFIED_SUBSYS_IDS: [&str; 2] = [
+pub const WCN7850_VERIFIED_SUBSYS_IDS: [&str; 3] = [
     r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B",
     r"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC",
+    r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA",
 ];
 /// 8086:A840 on these subsystems is an AX211 (GF radio), not a BE201 (Intel's netwtw6e.inf, #383).
 const AX211_BZ_SUBSYS_IDS: [&str; 4] = [
@@ -2038,6 +2040,37 @@ mod tests {
             r"PCI\VEN_17CB&DEV_1107&SUBSYS_8000105B&REV_01\4&1",
             r"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC0&REV_01\4&1",
             r"PCI\VEN_17CB&DEV_1103&SUBSYS_80001EAC&REV_01\4&1",
+        ] {
+            assert!(match_active(other).is_none(), "{other} must stay on its own driver");
+            assert!(manual_profile(other, "wcn7850").is_none(), "{other}");
+            assert!(wcn7850_verified_subsys_id(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn qca_wcn7850_accepts_17aae0e6_and_rejects_near_misses() {
+        let first = match_active(r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01\4&1").unwrap();
+        for id in [
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA&REV_01\4&1",
+            r"pci\ven_17cb&dev_1107&subsys_e0e617aa&rev_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA",
+        ] {
+            let p = match_active(id).unwrap_or_else(|| panic!("{id} must be active"));
+            assert_eq!(p, first, "{id} must use the same WCN7850 profile");
+            assert!(manual_profile(id, "wcn7850").is_some(), "{id}");
+            assert!(keep_ble_beacon_during_transfer(&p, id), "{id}");
+            assert_eq!(
+                wcn7850_verified_subsys_id(id),
+                Some(r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA"),
+                "{id}"
+            );
+        }
+        for other in [
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E717AA&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_17AAE0E6&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E6105B&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA0&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1103&SUBSYS_E0E617AA&REV_01\4&1",
         ] {
             assert!(match_active(other).is_none(), "{other} must stay on its own driver");
             assert!(manual_profile(other, "wcn7850").is_none(), "{other}");

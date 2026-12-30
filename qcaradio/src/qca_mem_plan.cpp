@@ -53,6 +53,13 @@ size_t wlfw_segment_align(uint32_t size, AlignPolicy policy) {
   if (policy == AlignPolicy::AlignPow2) {
     return next_pow2_at_least(size, k64K);
   }
+  if (policy == AlignPolicy::AlignAuto && size > kDelayedMemChunkLimit) {
+    /* WCN7850 hw2.0 rejects > 512 KiB Round-1 RESPOND_MEM bases that are only
+     * 64 KiB aligned (SYSERR 0x0006000D in cmnos_thread_patch.c on unfragmented
+     * high-RAM hosts). Require power-of-2 alignment for > 512 KiB segments while
+     * keeping <= 512 KiB target_mem_delayed chunks at 64 KiB alignment. */
+    return next_pow2_at_least(size, k64K);
+  }
   return k64K;
 }
 
