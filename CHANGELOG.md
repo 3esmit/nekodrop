@@ -19,6 +19,7 @@
 - **UGREEN AIC8800DC（USB `A69C:88DE`）**：新增独立纯用户态 WinUSB 2.4 GHz 按需 AirDrop 后端 `aicradio`（`nekodrop-radio-aic.exe`），支持按选定 PnP 实例绑定并在多张同类网卡存在歧义时安全拒绝（#856，感谢 @Futaoj）。
 - **MSI AXE5400 GUAXE54（USB `0DB0:991D`）**：新增实验性按需 AirDrop 支持，自动选频规避不可发现的 149 信道且避免重复重启，保留手动固定信道与其他网卡行为（#863，感谢 @Alecmin038）。
 - **MediaTek MT7921（`SUBSYS_46801A3B REV_00`）**：为该已实测板型开启实验性 5 GHz「上网和 AirDrop 同时用」模式，并完善休眠清理锁竞争与恢复流程（#855，感谢 @YoungSx）。
+- **MediaTek AWDL 兼容性**：按每个对端实际宣告的 HT/VHT/HE 接收能力动态配置 STA_REC/WTBL 速率与带宽，修复 iPhone 5s 等老款 iPhone 无法兼容的问题，同时保持对端主信道上下文与在线 PHY 更新不中断 BA 会话（#881，感谢 @YoungSx）。
 - **Intel AX211（Ma/GF）**：并发接收 AirDrop 时，等待站点普通与聚合发送队列排空后再发最终 `PM=1` 休眠通知并切入固件省电，正确处理入队被拒与边界回退，避免并发发送卡死（#812，感谢 @gavinzhangth）。
 
 #### 文件、互传与文档
@@ -26,7 +27,7 @@
 - 修复网址快捷方式路径含反斜杠导致丢失域名、以及在 UTF-16 边界截断组合 Emoji 的问题（#876，感谢 @charleszhang309）。
 - 修复 Windows 接收同名长文件追加编号后缀（`-1` 等）超过 255 UTF-16 单元导致保存失败的问题（#877，感谢 @charleszhang309）。
 - 华为分享拒绝 offer 时的 `unsupported number of files` 日志补充输出 `count`、`total` 与脱敏 TLV tag 列表，便于定位文件夹发送协议（#828、#878）。
-- 补充干净 Windows VM 中验证 `WinAwdlRadio` 驱动暂存与移除的测试文档（#875，感谢 @monnyschouten94-arch）。
+- 补充干净 Windows VM 中验证 `WinAwdlRadio` 驱动暂存与移除的测试文档，并新增 Windows 11 x64 register-proxy INF 离线验证脚本与说明（#875、#879，感谢 @monnyschouten94-arch）。
 
 ### English
 
@@ -39,6 +40,7 @@
 - **UGREEN AIC8800DC (USB `A69C:88DE`)**: Add experimental On-Demand 2.4 GHz WinUSB radio backend `aicradio` (`nekodrop-radio-aic.exe`) with strict PnP instance binding and fail-closed handling when multiple matching adapters are present (#856, thanks @Futaoj).
 - **MSI AXE5400 GUAXE54 (USB `0DB0:991D`)**: Add experimental On-Demand AirDrop support, remapping automatic channel 149 to 6 without restart loops while preserving manual pins and other boards (#863, thanks @Alecmin038).
 - **MediaTek MT7921 (`SUBSYS_46801A3B REV_00`)**: Enable experimental 5 GHz Concurrent mode for this verified board and tighten suspend cleanup contention handling (#855, thanks @YoungSx).
+- **MediaTek AWDL peer capabilities**: Parse each peer's advertised HT/VHT/HE receive capabilities instead of hardcoding VHT80/HE 2SS, improving compatibility with legacy iPhones (such as iPhone 5s) while preserving AWDL home context and refreshing late PHY updates without tearing down active BA sessions (#881, thanks @YoungSx).
 - **Intel AX211 (Ma/GF)**: Defer the final `PM=1` null frame and firmware power save until both normal and aggregate station TX rings drain, and handle rejected `PM=1` enqueues cleanly without stalling concurrent transfers (#812, thanks @gavinzhangth).
 
 #### Transfers, Files & Documentation
@@ -46,7 +48,7 @@
 - Keep hostnames in `.url` shortcut names when URLs contain backslashes and truncate on extended grapheme cluster boundaries so compound emojis stay intact (#876, thanks @charleszhang309).
 - Truncate long filenames on grapheme boundaries before appending collision suffixes (`-1`, etc.) so Windows 255 UTF-16 unit limits no longer break saving duplicate long files (#877, thanks @charleszhang309).
 - Include `count`, `total`, and redacted offer TLV tags in Huawei Share's `unsupported number of files` error log to aid folder-transfer debugging (#828, #878).
-- Document how to test `WinAwdlRadio` staging and removal in a clean Windows VM (#875, thanks @monnyschouten94-arch).
+- Document how to test `WinAwdlRadio` staging and removal in a clean Windows VM and add an offline Windows 11 x64 register-proxy INF verification script and tests (#875, #879, thanks @monnyschouten94-arch).
 
 ---
 
