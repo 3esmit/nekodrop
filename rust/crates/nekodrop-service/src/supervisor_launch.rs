@@ -479,6 +479,7 @@ impl SupervisorInner {
         // Start with new baselines when the AWDL pipe is reattached.
         if resume {
             self.rt.evidence.retune();
+            self.tx_stall.reset();
             self.rt.peer = None;
             self.rt.probing = None;
             self.rt.passive = self.rt.passive.map(|_| now);

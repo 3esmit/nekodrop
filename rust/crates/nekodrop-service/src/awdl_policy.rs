@@ -94,6 +94,7 @@ impl AwdlChannelPolicy {
 #[derive(Default)]
 pub(crate) struct ChannelEvidence {
     retuned: bool,
+    passive: bool,
     awdl: Counter,
     submitted: Counter,
     done: Counter,
@@ -123,13 +124,13 @@ impl Counter {
             .is_some_and(|(old, n)| n >= 0 && n < old)
     }
 
-    fn observe(&mut self, value: Option<i64>, retuned: bool) -> bool {
+    fn observe(&mut self, value: Option<i64>, needs_baseline: bool) -> bool {
         let Some(n) = value.filter(|n| *n >= 0) else {
             return false;
         };
         let old = self.last.replace(n);
-        self.sampled |= !retuned || old.is_some() || n == 0;
-        let increased = old.map_or(!retuned && n > 0, |v| n > v);
+        self.sampled |= !needs_baseline || old.is_some() || n == 0;
+        let increased = old.map_or(!needs_baseline && n > 0, |v| n > v);
         self.advanced |= increased;
         increased
     }
@@ -160,6 +161,7 @@ impl ChannelEvidence {
 
     pub fn begin_passive(&mut self) {
         // Keep the radio baselines but measure only this passive period.
+        self.passive = true;
         self.reset_protocol();
         for counter in [&mut self.awdl, &mut self.submitted, &mut self.done] {
             counter.advanced = false;
@@ -169,6 +171,7 @@ impl ChannelEvidence {
 
     pub fn resume(&mut self) {
         // Require a new completion after the firmware enables transmission.
+        self.passive = false;
         self.done.advanced = false;
     }
 
@@ -185,9 +188,12 @@ impl ChannelEvidence {
         {
             self.retune();
         }
-        self.submitted.observe(submitted, self.retuned);
-        self.done.observe(done, self.retuned);
-        self.awdl.observe(awdl, self.retuned)
+        // A first nonzero total can predate the passive notice. It proves
+        // neither progress nor an idle counter until another sample arrives.
+        let needs_baseline = self.retuned || self.passive;
+        self.submitted.observe(submitted, needs_baseline);
+        self.done.observe(done, needs_baseline);
+        self.awdl.observe(awdl, needs_baseline)
     }
 
     /// Returns activity for the idle timers. Only growth of awdld's decoded
@@ -221,6 +227,8 @@ impl ChannelEvidence {
     }
 
     pub fn unsuccessful(&self) -> bool {
+        // A timed-out probe may only have local broadcast completions.
+        // Connected passive recovery additionally requires blocked().
         !self.unicast && (!self.awdl.advanced || self.done.idle())
     }
 
@@ -354,6 +362,52 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn passive_counters_with_no_baseline_need_a_second_nonzero_sample() {
+        let mut e = ChannelEvidence::default();
+        e.begin_passive();
+        assert!(!e.observe(Some(10), Some(47), Some(45)));
+        assert!(!e.blocked());
+        assert!(!e.confirmed(true));
+        e.observe(Some(10), None, Some(45));
+        assert!(!e.blocked(), "submissions still lack a second sample");
+        e.observe(None, Some(47), None);
+        assert!(e.blocked());
+        assert!(e.observe(Some(11), None, None));
+        assert!(!e.blocked());
+    }
+
+    #[test]
+    fn passive_preserves_known_baselines_and_resume_requires_fresh_tx() {
+        let mut e = ChannelEvidence::default();
+        e.observe(Some(5), None, None);
+        e.begin_passive();
+        assert!(e.observe(Some(6), Some(0), None));
+        e.resume();
+        e.observe(None, None, Some(1));
+        assert!(e.confirmed(true), "first TX since launch was after resume");
+
+        e.begin_passive();
+        e.observe(Some(7), None, Some(2));
+        e.resume();
+        assert!(!e.confirmed(true), "passive completion cannot count");
+        e.observe(None, None, Some(3));
+        assert!(e.confirmed(true));
+    }
+
+    #[test]
+    fn missing_rx_can_expire_a_probe_but_does_not_prove_a_connected_block() {
+        let mut e = ChannelEvidence::default();
+        e.observe(None, Some(1), Some(1));
+        assert!(e.unsuccessful(), "TX alone does not prove a peer");
+        assert!(!e.blocked());
+        e.begin_passive();
+        e.observe(None, Some(1), Some(1));
+        assert!(!e.blocked(), "RX is unknown");
+        e.observe(Some(0), None, None);
+        assert!(e.blocked());
     }
 
     #[test]

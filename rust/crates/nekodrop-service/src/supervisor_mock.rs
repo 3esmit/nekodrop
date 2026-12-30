@@ -1077,7 +1077,7 @@ fn mcp_channel_trial() {
     assert_eq!(s.snapshot()["pinChannel"],0);
     assert_eq!(s.snapshot()["radioTrial"]["on"],149);
     assert_eq!(s.lock().launch_config().pin_channel,149);
-    s.on_client_disconnect(17);
+    s.on_client_disconnect_at(17, t + sec(4));
     assert_eq!(s.lock().effective_pin(),0);
 }
 #[cfg(test)]
@@ -1112,7 +1112,7 @@ fn unpinning_and_canceling_channel_trials_restore_automatic_selection() {
                 s.dispatch(17, &json!({"do":"radio-profile","card":card,"options":{"pinChannel":0}}), now);
             }
             "trial-stop" => { s.dispatch(17, &json!({"do":"radio-trial","stop":true}), now); }
-            "disconnect" => s.on_client_disconnect(17),
+            "disconnect" => s.on_client_disconnect_at(17, now),
             _ => {}
         }
         s.tick(now);
@@ -1132,9 +1132,9 @@ fn mcp_radio_trial() {
         s.dispatch(17, &req, t + sec(3));
         assert_eq!(s.lock().launch_config().high_throughput, !baseline);
         assert_eq!(s.lock().config.high_throughput, baseline);
-        s.on_client_disconnect(18);
+        s.on_client_disconnect_at(18, t + sec(4));
         assert!(s.lock().trial.is_some());
-        if disconnect { s.on_client_disconnect(17); } else { s.tick(t + sec(124)); }
+        if disconnect { s.on_client_disconnect_at(17, t + sec(5)); } else { s.tick(t + sec(124)); }
         assert_eq!(s.lock().launch_config().high_throughput, baseline);
         assert!(s.lock().trial.is_none());
     }
@@ -1450,7 +1450,7 @@ fn commands() {
     );
     send(json!({"do":"panel-visible","on":true}));
     assert!(s.lock().visible_panels.contains(&1));
-    s.on_client_disconnect(1);
+    s.on_client_disconnect_at(1, t);
     assert!(s.lock().visible_panels.is_empty());
     send(json!({"do":"wifi-disconnect"}));
     s.tick(t);
@@ -3242,7 +3242,7 @@ fn hold_radio_blocks_ondemand_wake_until_released_or_disconnected() {
     s.dispatch(9, &json!({"do":"hold-radio","on":true}), t + sec(2));
     s.tick(t + sec(2));
     assert!(!h.state().radio);
-    s.on_client_disconnect(9);
+    s.on_client_disconnect_at(9, t + sec(3));
     s.dispatch(7, &json!({"do":"wake"}), t + sec(3));
     s.tick(t + sec(3));
     assert!(h.state().radio);

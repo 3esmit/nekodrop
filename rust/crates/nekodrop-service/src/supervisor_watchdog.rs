@@ -67,6 +67,14 @@ fn event(text: &str) -> Value {
     }
 }
 impl SupervisorInner {
+    // A late ready line can change the public state before attachment is
+    // confirmed. Keep both output streams out of learning during that gap.
+    fn awdl_paused(&self) -> bool {
+        self.rt.retained
+            || self.rt.switch.is_some()
+            || matches!(self.rt.pending, Some(Work::Switch(_)))
+    }
+
     /// Parses `awdld` output for activity timestamps and throttles repetitive
     /// `"unhandled frame"` warnings (matching `Supervisor.Lines.cs`: first line
     /// is logged once, then one summary per minute so `service.log` and MCP
@@ -92,6 +100,9 @@ impl SupervisorInner {
                     return None;
                 }
             }
+        }
+        if self.awdl_paused() {
+            return Some(std::borrow::Cow::Borrowed(line));
         }
         if let Some((_, stats)) = line.split_once("| rx action ") {
             let (unicast, legacy) = if let Some((_, value)) = stats.split_once("| unicast rx ") {
@@ -153,8 +164,9 @@ impl SupervisorInner {
         if self.state != RadioState::On
             || !self.rt.wanted
             || self.mode_changing
+            || self.awdl_paused()
             || !self.automatic_channel()
-            || !matches!(self.channel, 44 | 149)
+            || !matches!(self.channel, 6 | 44 | 149)
             || self.automatic_target(self.channel) != self.channel
             || self.rt.passive.is_some()
             || !self
@@ -165,6 +177,11 @@ impl SupervisorInner {
             return false;
         }
         self.rt.probing = None;
+        // Communication can validate a remapped probe on 6, but only a
+        // 5 GHz social channel can become the saved preference.
+        if self.channel == 6 {
+            return false;
+        }
         let (previous, current) = (self.config.peer_channel, self.channel);
         if previous == current {
             return false;
@@ -189,7 +206,12 @@ impl SupervisorInner {
     }
 
     fn recovery_channel(&self, now: Instant) -> Option<(i32, &'static str)> {
-        if self.active_profile.is_none() || !matches!(self.channel, 44 | 149) {
+        // A peer's 5 GHz hint can launch a probe on 6. Only that probe
+        // may roll back from 6; a normal discovery start stays there.
+        let probing = self.rt.probing == Some(self.channel);
+        if self.active_profile.is_none()
+            || !(matches!(self.channel, 44 | 149) || self.channel == 6 && probing)
+        {
             return None;
         }
         let idle = age(now, self.last_data);
@@ -203,7 +225,7 @@ impl SupervisorInner {
         if self.wifi == "connected" && self.rt.passive.is_some() && !passive {
             return None;
         }
-        let failed_probe = self.rt.probing == Some(self.channel)
+        let failed_probe = probing
             && age(now, self.started_at) >= AwdlChannelPolicy::QUIET_AFTER_START
             && idle >= AwdlChannelPolicy::QUIET_MIN_DATA
             && self.rt.evidence.unsuccessful();
@@ -303,6 +325,9 @@ impl SupervisorInner {
                         .any(|k| k.has_key() && k.auto_connect))
     }
     fn watch(&mut self, now: Instant, radio: bool, awdl: bool, tap: bool, wired: bool) {
+        // Leases belong to control pipes, not a radio generation. Keep live
+        // owners across restarts but expire them even when the radio is off.
+        self.rt.air_leases.retain(|_, lease| lease.until > now);
         if self.rt.pending.is_some() {
             return;
         }
@@ -407,7 +432,6 @@ impl SupervisorInner {
         if !self.visible_panels.is_empty() {
             self.last_use = now
         }
-        self.rt.air_leases.retain(|_, lease| lease.until > now);
         let air_idle = self.rt.air_leases.is_empty();
         let quick = self.config.quick_release_ondemand && self.rt.quick.is_some_and(|t| now >= t);
         if self.effective_mode() == NetMode::OnDemand
@@ -644,6 +668,7 @@ impl Supervisor {
                     if let (Some(sub), Some(done)) = (tx_submitted, tx_done) {
                         if s.state == RadioState::On
                             && s.rt.wanted
+                            && !s.awdl_paused()
                             && s.tx_stall.observe(*sub, *done, tx_failed.unwrap_or(0), now)
                         {
                             s.stop_trial(now);
@@ -708,7 +733,10 @@ impl Supervisor {
                 }
             }
         }
-        if v["event"] == "channel" {
+        if v["event"] == "channel"
+            && (v.get("channel").is_none()
+                || parsed.iter().any(|ev| matches!(ev, RadioControlEvent::Channel { .. })))
+        {
             // Apply the state after the channel number. The legacy beacon
             // notice has a state only, with no separate Channel event.
             if v["state"] == "active" && s.rt.passive.take().is_some() {
@@ -839,7 +867,7 @@ impl Supervisor {
                 // During a live mode switch the new awdld may announce IPv6
                 // before the radio confirms attachment. Keep those notifications
                 // but do not learn or refresh activity until the switch finishes.
-                if output.radio || s.rt.retained || s.rt.switch.is_some() {
+                if output.radio {
                     Some(std::borrow::Cow::Borrowed(output.line.as_str()))
                 } else {
                     let line = s.awdl_line(&output.line, now);

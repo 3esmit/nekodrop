@@ -182,6 +182,10 @@ fn failed_move_rolls_back_and_temporarily_ignores_repeated_hints() {
     s.tick(t + sec(47));
     s.tick(t + sec(136));
     assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(
+        s.lock().rt.retry_channel_after.get(&149),
+        Some(&(t + sec(436)))
+    );
     assert_eq!(saved(&h), 44);
     h.line("ready on channel 44");
     h.line("event: wifi connected");
@@ -233,7 +237,7 @@ fn a_live_offer_or_transfer_wins_over_connecting_clients_until_retry_or_release(
         if retry {
             s.dispatch(1, &connecting, t + sec(34));
         } else {
-            s.on_client_disconnect(1);
+            s.on_client_disconnect_at(1, t + sec(34));
         }
         s.tick(t + sec(35));
         assert_eq!(s.snapshot()["channel"], 6);
@@ -304,10 +308,22 @@ fn passive_does_not_override_pins_or_an_active_transfer() {
         s.dispatch(1, &json!({"do":"transfer-done"}), t + sec(33));
         s.tick(t + sec(34));
         assert_eq!(s.snapshot()["channel"], 149);
-        s.on_client_disconnect(2);
+        s.on_client_disconnect_at(2, t + sec(35));
         s.tick(t + sec(35));
         assert_eq!(s.snapshot()["channel"], if pin == 0 { 6 } else { 149 });
     }
+}
+
+#[test]
+fn client_leases_expire_even_while_the_radio_is_off() {
+    let (s, h, t) = running("US", 44, 0);
+    s.dispatch(1, &json!({"do":"touch","airActive":true}), t + sec(2));
+    s.dispatch(2, &json!({"do":"stop"}), t + sec(3));
+    s.tick(t + sec(3));
+    assert!(!h.state().radio);
+    assert!(s.lock().rt.air_leases.contains_key(&1));
+    s.tick(t + sec(37));
+    assert!(s.lock().rt.air_leases.is_empty());
 }
 
 #[test]
@@ -666,7 +682,8 @@ fn a_manual_trial_neither_learns_nor_recovers() {
     assert_eq!(s.snapshot()["channel"], 149);
     assert_eq!(saved(&h), 44);
     assert!(!s.lock().config.peer_visits_149);
-    s.on_client_disconnect(1);
+    s.on_client_disconnect_at(1, t + sec(3));
+    assert_eq!(s.lock().next_trial, Some(t + sec(123)));
     s.tick(t + sec(3));
     assert_eq!(s.snapshot()["channel"], 44);
 }
@@ -687,6 +704,35 @@ fn passive_connected_recovery_requires_both_directions_to_be_idle() {
         assert_eq!(s.snapshot()["channel"], 149);
         assert_eq!(saved(&h), 149);
     }
+}
+
+#[test]
+fn passive_without_a_prior_sample_needs_a_second_reading_of_nonzero_counters() {
+    let (s, h, t) = running("", 149, 0);
+    let stats = r#"{"event":"stats","awdl":10,"tx_submitted":47,"tx_done":45}"#;
+    h.line("event: channel 149 passive");
+    h.line(stats);
+    s.tick(t + sec(2));
+    s.tick(t + sec(33));
+    assert_eq!(s.snapshot()["channel"], 149, "no evidence of idle yet");
+    h.line(stats);
+    s.tick(t + sec(34));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 0);
+}
+
+#[test]
+fn malformed_channel_cannot_release_passive_or_corrupt_the_tuned_channel() {
+    let (s, h, t) = running("US", 44, 0);
+    h.line("event: channel 44 passive");
+    h.line("event: channel 0 active");
+    h.line(r#"{"event":"channel","channel":4294967445,"state":"active"}"#);
+    s.tick(t + sec(2));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert!(s.lock().rt.passive.is_some());
+    h.line("beacon heard on channel 44: transmitting allowed here");
+    s.tick(t + sec(3));
+    assert!(s.lock().rt.passive.is_none());
 }
 
 #[test]
@@ -760,6 +806,7 @@ fn restarting_only_awdld_discards_queued_protocol_output_and_old_evidence() {
     h.unicast(4);
     h.line("event: peer-channel 44");
     h.line("event: peer-sequence 3 6,44,149");
+    h.line("tx: 42 submitted, 0 done, 0 failed");
     s.tick(t + sec(2));
     let radio = h.state().generation;
     s.dispatch(1, &json!({"do":"mode","mode":"off"}), t + sec(3));
@@ -773,25 +820,68 @@ fn restarting_only_awdld_discards_queued_protocol_output_and_old_evidence() {
     s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(5));
     s.tick(t + sec(5));
     s.lock().rt.ipv6_retries = 1;
+    let last_data = s.lock().last_data;
+    h.awdl_line("WARN : unhandled frame (-3)");
+    h.awdl_line("WARN : unhandled frame (-3)");
+    h.unicast(90);
+    h.unicast(91);
     h.awdl_line("INFO : host interface awdl0, index 47");
     h.line("client connected");
     s.tick(t + sec(6));
+    assert_eq!(s.lock().rt.unhandled_count, 1);
+    assert_eq!(s.lock().last_data, last_data);
     assert_eq!(s.lock().rt.ipv6_retries, 0);
     assert_eq!(s.lock().last_awdl_heard, t + sec(6));
     assert_eq!(h.state().generation, radio);
     assert_eq!(s.snapshot()["radio"], "on");
+    h.line("tx: 42 submitted, 0 done, 0 failed");
     h.line(r#"{"event":"stats","awdl":10,"tx_done":15}"#);
     h.line(r#"{"event":"stats","awdl":11,"tx_done":16}"#);
     h.unicast(5);
     h.state().lines.push(late);
     s.tick(t + sec(7));
+    assert_eq!(
+        h.state().generation,
+        radio,
+        "a fresh TX stall needs 15 seconds"
+    );
     assert_eq!(saved(&h), 0);
     h.unicast(6);
     s.tick(t + sec(8));
     assert_eq!(saved(&h), 44);
 }
 
-fn guaxe54_on_44(peer_channel: i32) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+#[test]
+fn a_late_ready_cannot_learn_while_the_station_is_retained_or_switching() {
+    for phase in ["queued", "switching", "retained"] {
+        let (s, h, t) = running("US", 0, 0);
+        {
+            let mut state = s.lock();
+            match phase {
+                "queued" => state.queue(Work::Switch(false)),
+                "switching" => {
+                    state.rt.switch = Some((false, 0, t));
+                    state.mode_changing = true;
+                }
+                _ => state.switched(false, t),
+            }
+        }
+        for line in [
+            "ready on channel 44",
+            "event: peer-channel 44",
+            r#"{"event":"stats","awdl":1,"tx_done":1}"#,
+            r#"{"event":"stats","awdl":2,"tx_done":2}"#,
+        ] {
+            s.ingest_radio_line(line, t + sec(2));
+        }
+        assert_eq!(saved(&h), 0, "{phase}");
+    }
+}
+
+fn guaxe54(
+    start_channel: i32,
+    peer_channel: i32,
+) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
     let profile = crate::card_catalog::match_active(r"USB\VID_0DB0&PID_991D").unwrap();
     let h = Arc::new(MockHardwareBackend::with_profile(profile));
     h.state().no_auto_saved = true;
@@ -799,7 +889,7 @@ fn guaxe54_on_44(peer_channel: i32) -> (Supervisor, Arc<MockHardwareBackend>, In
         ServiceConfig {
             mode: NetMode::Dedicated,
             country: "US".into(),
-            start_channel: 44,
+            start_channel,
             peer_channel,
             ..Default::default()
         },
@@ -809,38 +899,94 @@ fn guaxe54_on_44(peer_channel: i32) -> (Supervisor, Arc<MockHardwareBackend>, In
     let t = Instant::now();
     s.boot();
     s.tick(t);
-    assert_eq!(s.snapshot()["channel"], 44);
-    h.line("ready on channel 44");
+    assert_eq!(s.snapshot()["channel"], start_channel);
+    h.line(&format!("ready on channel {start_channel}"));
     (s, h, t)
 }
 
-#[test]
-fn usb_remap_uses_the_actual_target_for_cooldown_but_not_for_learning() {
-    let (s, h, t) = guaxe54_on_44(0);
+fn failed_remapped_probe(peer: i32) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+    let (s, h, t) = guaxe54(44, peer);
     h.line("event: peer-channel 44");
     h.line("event: peer-channel 149");
     h.line(r#"{"event":"stats","awdl":3,"tx_done":1}"#);
     s.tick(t + sec(1));
-    assert_eq!(saved(&h), 0, "the earlier 44 hint was superseded");
+    assert_eq!(saved(&h), peer, "the earlier 44 hint was superseded");
+    s.tick(t + sec(46));
+    assert_eq!(s.snapshot()["channel"], 6);
+    h.line("ready on channel 6");
+    h.line(r#"{"event":"stats","awdl":0,"tx_done":0}"#);
+    s.tick(t + sec(47));
+    let failed = t + sec(136);
+    s.tick(failed);
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(
+        s.lock().rt.retry_channel_after.get(&6),
+        Some(&(failed + sec(300)))
+    );
+    assert!(!s.lock().rt.retry_channel_after.contains_key(&149));
+    h.line("ready on channel 44");
+    s.tick(failed + sec(1));
+    (s, h, failed)
+}
+
+#[test]
+fn a_remapped_probe_ends_on_handback_or_verified_traffic_without_saving_six() {
+    for quit in [true, false] {
+        let (s, h, t) = guaxe54(6, 0);
+        h.line("event: peer-channel 44");
+        s.tick(t + sec(12));
+        assert_eq!(s.snapshot()["channel"], 44);
+        h.line("ready on channel 44");
+        h.line("event: peer-channel 149");
+        s.tick(t + sec(13));
+        s.tick(t + sec(57));
+        assert_eq!(s.lock().rt.probing, Some(6));
+        h.line("ready on channel 6");
+        s.tick(t + sec(58));
+        if quit {
+            s.dispatch(1, &json!({"do":"client-quit"}), t + sec(59));
+            s.tick(t + sec(59));
+            s.dispatch(2, &json!({"do":"client-open"}), t + sec(60));
+            s.tick(t + sec(60));
+            h.line("ready on channel 6");
+        } else {
+            h.unicast(1);
+            h.unicast(2);
+            h.line(r#"{"event":"stats","awdl":2,"tx_done":2}"#);
+        }
+        s.tick(t + sec(61));
+        assert_eq!(s.lock().rt.probing, None);
+        h.line(r#"{"event":"stats","awdl":0,"tx_done":0}"#);
+        s.tick(t + sec(151));
+        assert_eq!(s.snapshot()["channel"], 6);
+        assert!(s.lock().rt.retry_channel_after.is_empty());
+        assert_eq!(saved(&h), 0);
+    }
+}
+
+#[test]
+fn usb_remap_uses_the_actual_target_for_cooldown_but_not_for_learning() {
+    let (s, h, t) = failed_remapped_probe(0);
     let generation = h.state().generation;
-    s.lock().rt.retry_channel_after.insert(6, t + sec(60));
-    s.tick(t + sec(50));
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(2));
+    s.tick(t + sec(299));
     assert_eq!(h.state().generation, generation);
-    s.tick(t + sec(61));
+    s.tick(t + sec(300));
     assert_eq!(s.snapshot()["channel"], 6);
     assert_eq!(saved(&h), 0);
 
     // Even an unexpected in-process retune must not make a restricted
     // automatic channel eligible for persistence.
     h.line("ready on channel 6");
-    s.tick(t + sec(62));
+    s.tick(t + sec(301));
     h.line("event: channel 149 active");
     h.line("event: peer-channel 149");
     h.line(r#"{"event":"stats","awdl":4,"tx_done":2}"#);
     h.line(r#"{"event":"stats","awdl":5,"tx_done":3}"#);
     h.unicast(1);
     h.unicast(2);
-    s.tick(t + sec(63));
+    s.tick(t + sec(302));
     assert_eq!(s.snapshot()["channel"], 149);
     assert!(s.lock().rt.evidence.confirmed(false));
     assert_eq!(saved(&h), 0);
@@ -848,15 +994,16 @@ fn usb_remap_uses_the_actual_target_for_cooldown_but_not_for_learning() {
 
 #[test]
 fn quiet_recovery_checks_cooldown_after_the_adapter_remaps_149_to_6() {
-    let (s, h, t) = guaxe54_on_44(44);
+    let (s, h, t) = failed_remapped_probe(44);
     h.line(r#"{"event":"stats","awdl":0}"#);
-    s.tick(t + sec(1));
+    s.tick(t + sec(2));
     s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
     let generation = h.state().generation;
-    s.lock().rt.retry_channel_after.insert(6, t + sec(305));
-    s.tick(t + sec(301));
+    // The earlier 149 visit allows quiet recovery before cooldown ends.
+    s.tick(t + sec(90));
+    s.tick(t + sec(299));
     assert_eq!(h.state().generation, generation);
-    s.tick(t + sec(306));
+    s.tick(t + sec(300));
     assert_eq!(s.snapshot()["channel"], 6);
     assert_eq!(saved(&h), 44);
 }

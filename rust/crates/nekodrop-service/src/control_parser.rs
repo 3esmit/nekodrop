@@ -130,6 +130,12 @@ pub fn parse_radio_line(raw_line: &str) -> Vec<RadioControlEvent> {
     events
 }
 
+// A radio reports the actual channel, including non-social channels. Use the
+// NPP-Radio manifest range here and leave peer selection to the supervisor.
+fn radio_channel(n: i64) -> Option<i32> {
+    i32::try_from(n).ok().filter(|ch| (1..=233).contains(ch))
+}
+
 fn try_parse_json_event(text: &str, events: &mut Vec<RadioControlEvent>) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return false;
@@ -141,14 +147,13 @@ fn try_parse_json_event(text: &str, events: &mut Vec<RadioControlEvent>) -> bool
         return false;
     };
 
-    let int_opt = |k: &str| obj.get(k).and_then(Value::as_i64).map(|n| n as i32);
     let i64_opt = |k: &str| obj.get(k).and_then(Value::as_i64);
     let bool_opt = |k: &str| obj.get(k).and_then(Value::as_bool);
 
     match kind {
         "ready" => {
             events.push(RadioControlEvent::Ready {
-                channel: int_opt("channel"),
+                channel: i64_opt("channel").and_then(radio_channel),
             });
             if let Some(mac) = normalize_hex_mac(obj.get("mac").and_then(Value::as_str)) {
                 events.push(RadioControlEvent::FactoryMac { mac });
@@ -156,7 +161,7 @@ fn try_parse_json_event(text: &str, events: &mut Vec<RadioControlEvent>) -> bool
             true
         }
         "channel" => {
-            if let Some(ch) = int_opt("channel") {
+            if let Some(ch) = i64_opt("channel").and_then(radio_channel) {
                 events.push(RadioControlEvent::Channel { channel: ch });
             }
             true
@@ -237,7 +242,10 @@ fn tx_regex() -> &'static Regex {
 // attempts (sent/tx) and leave tx_submitted unset for the stall detector.
 fn awdl_tx_done(text: &str) -> Option<i64> {
     if let Some((_, tx)) = text.split_once("; tx: ") {
-        let (acked, _) = tx.split_once(" acked, ")?;
+        let acked = tx
+            .split_once(" acked, ")
+            .map(|(count, _)| count)
+            .or_else(|| tx.strip_suffix(" acked"))?;
         return acked.rsplit(" sent, ").next()?.parse().ok();
     }
     let (_, tx) = text.split_once("(tx ")?;
@@ -298,7 +306,8 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         let ch = rest
             .split_whitespace()
             .next()
-            .and_then(|s| s.trim_end_matches(&[',', ';', '.'][..]).parse::<i32>().ok());
+            .and_then(|s| s.trim_end_matches(&[',', ';', '.'][..]).parse().ok())
+            .and_then(radio_channel);
         events.push(RadioControlEvent::Ready { channel: ch });
         return;
     }
@@ -308,10 +317,9 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
         .strip_prefix("channel ")
         .and_then(|s| s.split_once(" -> "))
     {
-        if let (Ok(_), Ok(channel @ 1..)) = (from.parse::<u8>(), to.parse::<u8>()) {
-            events.push(RadioControlEvent::Channel {
-                channel: channel.into(),
-            });
+        let channel = to.parse().ok().and_then(radio_channel);
+        if let (Ok(_), Some(channel)) = (from.parse::<u8>(), channel) {
+            events.push(RadioControlEvent::Channel { channel });
             return;
         }
     }
@@ -511,6 +519,39 @@ mod tests {
     }
 
     #[test]
+    fn reported_channels_follow_radio_capabilities_without_integer_wraparound() {
+        for (ch, expected) in [
+            (1, Some(1)),
+            (36, Some(36)),
+            (233, Some(233)),
+            (-1, None),
+            (0, None),
+            (234, None),
+            (4_294_967_340_i64, None), // would wrap to 44
+        ] {
+            for line in [
+                format!(r#"{{"event":"channel","channel":{ch}}}"#),
+                format!("channel 44 -> {ch}"),
+            ] {
+                let events = parse_radio_line(&line);
+                match expected {
+                    Some(channel) => assert_eq!(events, [RadioControlEvent::Channel { channel }]),
+                    None => assert!(events.is_empty(), "{line}"),
+                }
+            }
+            for line in [
+                format!(r#"{{"event":"ready","channel":{ch}}}"#),
+                format!("ready on channel {ch}, waiting for a client"),
+            ] {
+                assert_eq!(
+                    parse_radio_line(&line),
+                    [RadioControlEvent::Ready { channel: expected }]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn parses_only_successful_awdl_completions_from_combined_reports() {
         for (line, expected) in [
             (
@@ -541,6 +582,9 @@ mod tests {
                 "rx: 25 frames, 3 awdl, 2 addressed to us; tx: 9 sent, 9 failed",
                 None,
             ),
+            ("rx: 25 frames, 3 awdl; tx: 4 acked", Some(4)),
+            ("rx: 25 frames, 3 awdl; tx: 9 sent, 0 acked", Some(0)),
+            ("rx: 25 frames, 3 awdl; tx: 9 sent, 4 acked_late", None),
         ] {
             let events = parse_radio_line(line);
             assert!(

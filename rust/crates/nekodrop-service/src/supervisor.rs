@@ -450,6 +450,7 @@ impl SupervisorInner {
         self.rt.ipv6_retry_at = None;
         self.rt.ipv6_in_flight = false;
         if self.rt.stopping {
+            self.rt.probing = None;
             self.rt.ipv6_retries = 0;
             self.rt.ipv6_detail = false;
         }
@@ -1310,6 +1311,9 @@ impl Supervisor {
                             until: now + Duration::from_secs(35),
                             connecting: cmd["airConnecting"].as_bool().unwrap_or(false),
                         };
+                        // A pipe reports the strongest activity across its jobs.
+                        // On retry it must be able to release its own offer
+                        // immediately, without downgrading another client.
                         s.rt.air_leases.insert(id, lease);
                     }
                     Some(false) => {
@@ -1526,8 +1530,10 @@ impl Supervisor {
         replies
     }
     pub fn on_client_disconnect(&self, id: u64) {
+        self.on_client_disconnect_at(id, Instant::now());
+    }
+    fn on_client_disconnect_at(&self, id: u64, now: Instant) {
         let mut s = self.lock();
-        let now = Instant::now();
         s.rt.air_leases.remove(&id);
         s.radio_holds.remove(&id);
         s.panel(id, false, now);
