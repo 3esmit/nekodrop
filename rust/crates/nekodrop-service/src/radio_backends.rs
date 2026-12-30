@@ -2,7 +2,7 @@
 //! Radio vendor backends, per-chip runtime traits, experimental option support,
 //! and daemon launch-argument planning matching `app/service/Radio/{RadioBackends,IntelBackend,MediaTekBackend,RealtekBackend}.cs`.
 
-use crate::card_catalog::{is_ax201_sof_hr, is_be200, is_be201, is_be211, AdapterProfile, ChipKind};
+use crate::card_catalog::{is_ax201_sof_hr, is_ax211_sc, is_be200, is_be201, is_be211, AdapterProfile, ChipKind};
 use serde::{Deserialize, Serialize};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 use std::path::Path;
@@ -502,7 +502,15 @@ pub fn supported_options(profile: &AdapterProfile) -> RadioOptions {
                     | RadioOptions::DATA_PLANE_ACCEL
                     | RadioOptions::STATION_WIFI6;
             }
-            if caps.supports_aggregate && !is_be211(profile) && !is_be200(profile) && !is_be201(profile) {
+            // Panther Lake Sc/GF AX211 (8086:E440 / 00948086) receives 0 unicast RX data
+            // when HE80 / 8 KiB DMA buffers are enabled (#831), so keep HIGH_THROUGHPUT off
+            // alongside the other Bz/Sc MLD cards.
+            if caps.supports_aggregate
+                && !is_be211(profile)
+                && !is_ax211_sc(profile)
+                && !is_be200(profile)
+                && !is_be201(profile)
+            {
                 opts |= RadioOptions::HIGH_THROUGHPUT;
             }
             opts
@@ -1382,8 +1390,8 @@ mod tests {
                 "be200",
             ],
         );
-        // BE211 (8086:E440, WH): --aggregate and --bz-block-ack, never --he80. The AX211
-        // on the same PCI ID keeps the arguments every other AX211 gets.
+        // BE211 (8086:E440, WH): --aggregate and --bz-block-ack, never --he80.
+        // Panther Lake AX211 (8086:E440 / 00948086, sc-a0-gf) also keeps --he80 off (#831).
         let be211 = match_active(r"PCI\VEN_8086&DEV_E440&SUBSYS_41108086&REV_00\3&1").unwrap();
         assert!(!supported_options(&be211).contains(RadioOptions::HIGH_THROUGHPUT));
         assert_launch(
@@ -1392,9 +1400,18 @@ mod tests {
             &["149", "--width", "80", "--tx-window", "64", "--aggregate", "--bz-block-ack"],
         );
         let sc_gf = match_active(r"PCI\VEN_8086&DEV_E440&SUBSYS_00948086&REV_00\3&1").unwrap();
-        assert_eq!(supported_options(&sc_gf), supported_options(&bz7740));
+        assert!(!supported_options(&sc_gf).contains(RadioOptions::HIGH_THROUGHPUT));
+        assert_eq!(
+            supported_options(&sc_gf),
+            RadioOptions::FAST_UNLOCK
+                | RadioOptions::COEX_PLAN
+                | RadioOptions::DATA_PLANE_ACCEL
+                | RadioOptions::STATION_WIFI6
+        );
+        let sc_gf_launch = plan(sc_gf, 149, "", None, true, false, false, false, true, false);
+        assert_eq!(sc_gf_launch.awdl_he80_override, Some(false));
         assert_launch(
-            &plan(sc_gf, 149, "", None, true, false, false, false, false, false),
+            &sc_gf_launch,
             "nekodrop-radio.exe",
             &["149", "--width", "80", "--tx-window", "64", "--aggregate"],
         );

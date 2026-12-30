@@ -574,8 +574,12 @@ pub fn keep_ble_beacon_during_transfer(profile: &AdapterProfile, instance_id: &s
 }
 
 /// Whether `profile` is the BE211 (WH radio), not the AX211 that shares `8086:E440`.
+pub fn is_ax211_sc(profile: &AdapterProfile) -> bool {
+    *profile == ax211_sc_profile()
+}
+
 pub fn is_be211(profile: &AdapterProfile) -> bool {
-    profile.vendor_id == "8086" && profile.device_id == "E440" && *profile != ax211_sc_profile()
+    profile.vendor_id == "8086" && profile.device_id == "E440" && !is_ax211_sc(profile)
 }
 
 /// Whether `profile` is the BE200: the discrete `8086:272B`, or the BE200 model

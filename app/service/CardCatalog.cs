@@ -665,6 +665,12 @@ public static class CardCatalog
                          "nekodrop-radio.exe", "149", "--width", "80", "--country", "CN",
                          "--tx-window", "64", "--aggregate", "--bz-block-ack"),
               "E440 WH launch args carry --aggregate and --bz-block-ack, as the BE200's do");
+        Check(e440Gf is not null &&
+              !SupportedOptions(e440Gf).HasFlag(RadioOptions.HighThroughput) &&
+              BuildRadioLaunch(e440Gf, 149, "CN", null, true, false, highThroughput: true) is { AwdlHe80Override: false } gfLaunch &&
+              SameLaunch(gfLaunch, "nekodrop-radio.exe", "149", "--width", "80", "--country", "CN",
+                         "--tx-window", "64", "--aggregate"),
+              "E440 GF (Panther Lake AX211) keeps --he80 and awdld HE80 off (#831)");
 
         // Parsing: case, boundaries, other buses.
         Check(TryParsePciId("pci\\ven_8086&dev_43f0&subsys_00748086\\3&1", out var v1, out var d1) && v1 == "8086" && d1 == "43F0",
