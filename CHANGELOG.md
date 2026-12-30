@@ -6,6 +6,26 @@
 
 ---
 
+## v3.8.6 (Preview / 预览版)
+
+### 中文
+
+- Windows on ARM64 安装时自动改为仅局域网互传，不再卡在驱动步骤，设置页也不再显示「服务未运行」（#857、#858）。
+- 网卡停在 Code 10 时，重启服务后仍保留恢复状态，避免反复尝试（#803）。
+- 修复 UTF-16 链接快捷方式无法识别、长网址快捷方式保存时丢失扩展名，以及名称带点的实况照片与视频编号不一致（#852、#853、#854）。
+- 更新 ZIP、zbus 等依赖，每周自动检查已知漏洞。解压时，条目实际大小超出声明会立即停止（#865、#866、#867）。
+- 标题栏关闭按钮悬停时显示主题背景（#870）。
+
+### English
+
+- On Windows on ARM64, Setup now installs LAN sharing only instead of stopping at the driver step, and Settings no longer reports that the service is not running (#857, #858).
+- When a card is stuck at Code 10, its recovery state now survives service restarts, which avoids repeated attempts (#803).
+- Fix UTF-16 link shortcuts that were not recognized, long web address shortcuts that lost their extension, and mismatched numbering for Live Photo pairs with dots in the name (#852, #853, #854).
+- Update ZIP, zbus and other dependencies, with a weekly check for known vulnerabilities. Extraction stops when an entry is larger than it declares (#865, #866, #867).
+- The title bar close button shows a themed background on hover (#870).
+
+---
+
 ## v3.8.5 (Preview / 预览版)
 
 ### 中文

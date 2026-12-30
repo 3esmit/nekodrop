@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
-use nekodrop_core::l10n::L;
+use nekodrop_core::{l10n::L, trusted_senders};
 use serde_json::{Value, json};
 
 const MODES: [&str; 4] = mode_picture::ORDER;
@@ -25,7 +25,7 @@ impl Preferences {
         let mut list = s
             .trusted
             .iter()
-            .filter(|v| !self.removed.contains(v))
+            .filter(|v| !self.removed.iter().any(|r| trusted_senders::covers(r, v)))
             .cloned()
             .collect::<Vec<_>>();
         for v in &self.added {
@@ -362,7 +362,7 @@ impl Ui {
                     31.,
                     y + 14.,
                     410.,
-                    device.replace('|', " · "),
+                    trusted_senders::label(device),
                     13.,
                     INK,
                 ))
@@ -383,7 +383,7 @@ impl Ui {
             let recent = state
                 .recent
                 .iter()
-                .filter(|v| !list.contains(v))
+                .filter(|v| trusted_senders::has_account(v) && !list.contains(v))
                 .take(8)
                 .collect::<Vec<_>>();
             let h = recent.len().max(1) as f32 * 32. + 8.;
@@ -408,7 +408,7 @@ impl Ui {
                             7.,
                             16.,
                             262.,
-                            device.replace('|', " · "),
+                            trusted_senders::label(device),
                             13.,
                             INK,
                         )),
