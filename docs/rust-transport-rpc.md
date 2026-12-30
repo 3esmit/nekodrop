@@ -78,6 +78,9 @@ the same certificate and key, or identify a receiver across sessions.
   Interrupted sends report failure and are never replayed.
 - `protocol.event` wraps engine events under `data`, including `peer`, `asked`,
   `incoming`, `stored`, `lost` and `send`. The envelope identifies the originating protocol.
+- For AirDrop sends, declining `/Ask` yields `state: "declined"`. If the receiver
+  accepts the offer but rejects `/Upload`, the send ends with `state: "failed"`
+  and `reason: "upload_refused"`.
 - `plugin.call` contains `data.id`, `data.name` and `data.args`. Check the requested action
   in the UI before acting. Calls expire after 60 seconds or on worker exit.
 - `runtime.status` lists live protocols. After a daemon restart request the desired
