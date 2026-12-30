@@ -696,6 +696,168 @@ fn restarting_only_awdld_discards_queued_protocol_output_and_old_evidence() {
     assert_eq!(saved(&h), 44);
 }
 
+fn guaxe54_on_44(peer_channel: i32) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+    let profile = crate::card_catalog::match_active(r"USB\VID_0DB0&PID_991D").unwrap();
+    let h = Arc::new(MockHardwareBackend::with_profile(profile));
+    h.state().no_auto_saved = true;
+    let s = Supervisor::with_backend(
+        ServiceConfig {
+            mode: NetMode::Dedicated,
+            country: "US".into(),
+            start_channel: 44,
+            peer_channel,
+            ..Default::default()
+        },
+        &RadioPluginHost::default(),
+        h.clone(),
+    );
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    assert_eq!(s.snapshot()["channel"], 44);
+    h.line("ready on channel 44");
+    (s, h, t)
+}
+
+#[test]
+fn usb_remap_uses_the_actual_target_for_cooldown_but_not_for_learning() {
+    let (s, h, t) = guaxe54_on_44(0);
+    h.line("event: peer-channel 44");
+    h.line("event: peer-channel 149");
+    h.line(r#"{"event":"stats","awdl":3,"tx_done":1}"#);
+    s.tick(t + sec(1));
+    assert_eq!(saved(&h), 0, "the earlier 44 hint was superseded");
+    let generation = h.state().generation;
+    s.lock().rt.retry_channel_after.insert(6, t + sec(60));
+    s.tick(t + sec(50));
+    assert_eq!(h.state().generation, generation);
+    s.tick(t + sec(61));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(saved(&h), 0);
+
+    // Even an unexpected in-process retune must not make a restricted
+    // automatic channel eligible for persistence.
+    h.line("ready on channel 6");
+    s.tick(t + sec(62));
+    h.line("event: channel 149 active");
+    h.line("event: peer-channel 149");
+    h.line(r#"{"event":"stats","awdl":4,"tx_done":2}"#);
+    h.line(r#"{"event":"stats","awdl":5,"tx_done":3}"#);
+    h.unicast(1);
+    h.unicast(2);
+    s.tick(t + sec(63));
+    assert_eq!(s.snapshot()["channel"], 149);
+    assert!(s.lock().rt.evidence.confirmed(false));
+    assert_eq!(saved(&h), 0);
+}
+
+#[test]
+fn quiet_recovery_checks_cooldown_after_the_adapter_remaps_149_to_6() {
+    let (s, h, t) = guaxe54_on_44(44);
+    h.line(r#"{"event":"stats","awdl":0}"#);
+    s.tick(t + sec(1));
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+    let generation = h.state().generation;
+    s.lock().rt.retry_channel_after.insert(6, t + sec(305));
+    s.tick(t + sec(301));
+    assert_eq!(h.state().generation, generation);
+    s.tick(t + sec(306));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn single_band_radio_does_not_restart_or_learn_for_5ghz_hints() {
+    let (s, h, t) = setup(
+        ServiceConfig {
+            mode: NetMode::Dedicated,
+            start_channel: 149,
+            ..Default::default()
+        },
+        ChipKind::Aic8800Dc,
+    );
+    h.state().no_auto_saved = true;
+    boot(&s, &h, t);
+    assert_eq!(s.snapshot()["channel"], 6);
+    let generation = h.state().generation;
+    for (elapsed, ch) in [(20, 44), (60, 149)] {
+        h.line(&format!("event: peer-channel {ch}"));
+        h.line(r#"{"event":"stats","awdl":5,"tx_done":3}"#);
+        s.tick(t + sec(elapsed));
+        assert_eq!(h.state().generation, generation);
+        assert_eq!(saved(&h), 0);
+    }
+}
+
+#[test]
+fn mt7921_concurrent_resume_needs_new_radio_and_protocol_evidence() {
+    let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST";
+    let profile = crate::card_catalog::match_active(id).unwrap();
+    let h = Arc::new(MockHardwareBackend::with_profile(profile));
+    h.state().instance_id = Some(id.into());
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(),
+        channel: 161,
+        passphrase: Some("password".into()),
+        ..Default::default()
+    });
+    let cfg = ServiceConfig {
+        start_channel: 44,
+        mode: NetMode::OnDemand,
+        ..Default::default()
+    };
+    let s = Supervisor::with_backend(cfg, &RadioPluginHost::default(), h.clone());
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(1));
+    s.tick(t + sec(2));
+    h.line("ready on channel 44");
+    h.line("event: wifi connected");
+    s.tick(t + sec(3));
+    assert_eq!(s.snapshot()["wifi"], "connected");
+    assert!(h.state().awdl);
+    h.unicast(3);
+    h.unicast(4);
+    s.tick(t + sec(4));
+    assert_eq!(s.lock().last_data, t + sec(4));
+    assert_eq!(saved(&h), 0);
+    h.line("event: peer-channel 44");
+    h.unicast(99);
+    let late = std::mem::take(&mut h.state().lines);
+    s.suspend();
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    assert_eq!(s.snapshot()["channel"], 44);
+    h.line("ready on channel 44");
+    h.line("event: wifi connected");
+    s.tick(t + sec(53));
+    assert_eq!(s.snapshot()["effectiveMode"], "concurrent");
+    assert_eq!(s.snapshot()["wifi"], "connected");
+    assert!(h.state().awdl);
+    // Queue old lines behind a live baseline, after the new daemon starts.
+    h.unicast(1);
+    h.state().lines.extend(late);
+    h.line(
+        "mtkradio: rx: 25 frames, 3 awdl, 2 addressed to us, 1 our own echoes, \
+            ba=0/0/0/0; tx: 4 acked, 0 failed",
+    );
+    s.tick(t + sec(54));
+    assert!(s.lock().rt.evidence.confirmed(true));
+    assert!(!s.lock().rt.evidence.confirmed(false));
+    assert_eq!(saved(&h), 0, "ignore both pre-suspend output streams");
+    h.unicast(2);
+    s.tick(t + sec(55));
+    assert_eq!(saved(&h), 44);
+    assert!(h
+        .state()
+        .saved_config
+        .as_ref()
+        .unwrap()
+        .concurrent_allowed(id));
+}
+
 #[test]
 fn mediatek_channel_changes_isolate_protocol_and_radio_counters() {
     for (chip, line) in [

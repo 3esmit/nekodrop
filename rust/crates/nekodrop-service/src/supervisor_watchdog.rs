@@ -155,6 +155,7 @@ impl SupervisorInner {
             || self.mode_changing
             || !self.automatic_channel()
             || !matches!(self.channel, 44 | 149)
+            || self.automatic_target(self.channel) != self.channel
             || self.rt.passive.is_some()
             || !self
                 .rt
@@ -188,7 +189,7 @@ impl SupervisorInner {
     }
 
     fn recovery_channel(&self, now: Instant) -> Option<(i32, &'static str)> {
-        if !matches!(self.channel, 44 | 149) {
+        if self.active_profile.is_none() || !matches!(self.channel, 44 | 149) {
             return None;
         }
         let idle = age(now, self.last_data);
@@ -236,7 +237,6 @@ impl SupervisorInner {
         } else {
             return None;
         };
-        let chip = self.active_profile.as_ref()?.chip;
         let regional = radio_backends::known_5ghz_social_channel(&self.config.country);
         // Roll back to a working preference first. Never infer permission for
         // 149 from a sequence alone. Some radios remap 6 back to the same 5 GHz
@@ -244,13 +244,14 @@ impl SupervisorInner {
         [self.saved_channel(), regional.unwrap_or(44), 6, 44]
             .into_iter()
             .filter(|ch| matches!(ch, 6 | 44 | 149))
-            .map(|ch| radio_backends::chip_channel_for(chip, ch, Some(&self.config.country)))
+            .map(|ch| self.automatic_target(ch))
             .find(|ch| *ch != self.channel && !self.rt.retry_channel_after.contains_key(ch))
             .map(|ch| (ch, reason))
     }
     /// Looks after the card once Windows has woken; true when that queued work.
     fn wake_up(&mut self, at: Instant) -> bool {
-        if self.rt.shutdown || self.rt.stopping {
+        if self.rt.shutdown || self.rt.stopping
+            || self.rt.hold && self.config.card_off_bus && self.traits().quiesce_before_suspend {
             return false;
         }
         if !self.rt.wanted {
@@ -443,7 +444,8 @@ impl SupervisorInner {
                 self.queue(Work::Launch(next));
                 return;
             }
-            if let Some((ch, t)) = self.rt.peer {
+            if let Some((peer_ch, t)) = self.rt.peer {
+                let ch = self.automatic_target(peer_ch);
                 if ch != self.channel
                     && !self.rt.retry_channel_after.contains_key(&ch)
                     && AwdlChannelPolicy::channel_move_ready(
@@ -521,8 +523,8 @@ impl Supervisor {
                 }
                 if let Some(ch @ (44 | 149)) = v["channel"].as_i64() {
                     let ch = ch as i32;
-                    // Some radios only report a change once. Keep the hint
-                    // during cooldown and gate the actual move in watch().
+                    // Remember the advertised channel, even during cooldown.
+                    // A remapped launch target is not a matching announcement.
                     if s.automatic_channel() && s.rt.peer.is_none_or(|p| p.0 != ch) {
                         s.rt.peer = Some((ch, now))
                     }
@@ -535,6 +537,11 @@ impl Supervisor {
             use RadioControlEvent::*;
             match ev {
                 Ready { channel } => {
+                    if s.config.card_off_bus && s.traits().quiesce_before_suspend {
+                        // A delayed greeting from the same output batch is not
+                        // evidence that the failed shutdown has been recovered.
+                        continue;
+                    }
                     if s.state != RadioState::On {
                         s.last_use = now
                     }
@@ -543,7 +550,7 @@ impl Supervisor {
                     s.rt.retry_at = None;
                     if s.config.card_off_bus {
                         s.config.card_off_bus = false;
-                        save = true
+                        save = true;
                     }
                     if let Some(ch) = channel {
                         s.reported_channel(*ch, now);
@@ -794,6 +801,9 @@ impl Supervisor {
             }
         }
         let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lock().rt.suspended {
+            return;
+        }
         let before = self.snapshot();
         for output in self.hw.output() {
             let log_line = {
