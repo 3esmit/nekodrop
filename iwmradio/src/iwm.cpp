@@ -361,6 +361,16 @@ void IwmDevice::stop_device() {
     }
     if (iwm_uses_legacy_rx(_proxy.device())) {
       wr(IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+      bool rx_idle = false;
+      for (int i = 0; i < 1000; i++) {
+        if (rd(IWM_FH_MEM_RSSR_RX_STATUS_REG) &
+            IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE) {
+          rx_idle = true;
+          break;
+        }
+        delay_us(10);
+      }
+      if (!rx_idle) _log("WARN: legacy RX DMA did not become idle before reset");
     } else {
       /* Disable MQ-RX RFH DMA */
       write_prph(IWM_RFH_RXF_DMA_CFG, 0);
