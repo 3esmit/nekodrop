@@ -936,6 +936,13 @@ enum AirNotice {
     TransferDone,
 }
 
+// Each control pipe owns its activity and panel state. A disconnect and
+// reconnect can both happen between ticks, even with an identical snapshot.
+fn service_reconnected(connection: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+    let connected = connection.borrow_and_update();
+    connected.has_changed() && *connected
+}
+
 // A pending offer already needs a stable channel, but only an actual transfer
 // can trigger the service's quick on-demand hand-back. Coalesce a simultaneous
 // heartbeat with the transition so a second touch cannot cancel that hand-back.
@@ -954,6 +961,27 @@ fn air_notice(
         (Idle, Idle) => (heartbeat && panel).then_some(Panel),
         (Idle, _) => Some(Active(true)),
         _ => heartbeat.then_some(Active(true)),
+    }
+}
+
+#[test]
+fn reconnect_renews_air_activity_once_without_waiting_for_the_heartbeat() {
+    use AirActivity::*;
+    let (tx, mut rx) = tokio::sync::watch::channel(true);
+    assert!(!service_reconnected(&mut rx));
+    tx.send(false).unwrap();
+    assert!(!service_reconnected(&mut rx));
+    tx.send(true).unwrap();
+    assert!(service_reconnected(&mut rx));
+    for state in [Pending, Transferring] {
+        tx.send(false).unwrap();
+        tx.send(true).unwrap();
+        let refresh = service_reconnected(&mut rx);
+        assert_eq!(
+            air_notice(state, state, false, refresh, false),
+            Some(AirNotice::Active(true)),
+        );
+        assert!(!service_reconnected(&mut rx));
     }
 }
 
@@ -1036,6 +1064,7 @@ async fn run(
     // The public service event is sanitized for plugins. Only the local UI
     // may subscribe to the private SSID, scan and saved-network snapshots.
     let mut station = d.core.service_link().map(|l| l.subscribe_state());
+    let mut connection = d.core.service_link().map(|l| l.subscribe_connection());
     if let Some(rx) = &mut station {
         s.wifi = rx.borrow_and_update().clone().unwrap_or_default();
     } else if d.core.lan_only() {
@@ -1188,6 +1217,7 @@ async fn run(
             if s.mcp.enabled{access.observe(v);}
         }
         let mut heartbeat = false;
+        let mut reconnected = false;
         match input {
             Input::Identity(automatic,changed,pending)=>{
                 identity_dir=nekodrop_core::appleid::AppleIdentity::default_out_dir();
@@ -1960,6 +1990,8 @@ async fn run(
                     s.online = !s.protocols.is_empty();
                     heartbeat = counter % 250 == 1;
                 }
+                reconnected = connection.as_mut().is_some_and(service_reconnected);
+                heartbeat |= reconnected;
                 if history {
                     s.history = Arc::new(d.core.history());
                     history = false;
@@ -2095,6 +2127,9 @@ async fn run(
                 None => {}
             }
             air_activity = current;
+            if reconnected && browse.panel {
+                link.set_panel_visible(true).await;
+            }
         }
         if dirty {
             let mtav1_busy = tr.mtav1_busy();

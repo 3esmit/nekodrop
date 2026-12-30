@@ -190,6 +190,10 @@ impl ServiceLink {
         *self.connected_rx.borrow()
     }
 
+    pub fn subscribe_connection(&self) -> watch::Receiver<bool> {
+        self.connected_rx.clone()
+    }
+
     pub fn subscribe_state(&self) -> watch::Receiver<Option<Value>> {
         self.state_rx.clone()
     }
