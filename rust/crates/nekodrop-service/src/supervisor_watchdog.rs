@@ -175,6 +175,11 @@ impl SupervisorInner {
             && self.rt.evidence.unsuccessful()
             && idle >= seconds(30)
             && (self.wifi != "connected" || self.rt.evidence.blocked());
+        // On a connected passive channel, neither a probe timeout nor silence
+        // can substitute for explicit evidence that both RX and TX are idle.
+        if self.wifi == "connected" && self.rt.passive.is_some() && !passive {
+            return None;
+        }
         let failed_probe = self.rt.probing == Some(self.channel)
             && age(now, self.started_at) >= AwdlChannelPolicy::QUIET_AFTER_START
             && idle >= AwdlChannelPolicy::QUIET_MIN_DATA

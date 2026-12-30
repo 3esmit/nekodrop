@@ -104,6 +104,73 @@ fn passive_concurrent_wifi_waits_for_explicit_zero_counters_then_recovers() {
 }
 
 #[test]
+fn searching_on_a_passive_cached_channel_waits_for_both_tx_counters() {
+    for stats in [
+        r#"{"event":"stats","awdl":0}"#,
+        r#"{"event":"stats","awdl":0,"tx_submitted":0}"#,
+        r#"{"event":"stats","awdl":0,"tx_done":0}"#,
+    ] {
+        let (s, h, t) = running("US", 149, 0);
+        s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+        h.line("event: channel 149 passive");
+        h.line(stats);
+        s.tick(t + sec(2));
+        let generation = h.state().generation;
+        for elapsed in [33, 301] {
+            s.tick(t + sec(elapsed));
+            assert_eq!(s.snapshot()["channel"], 149, "{stats} at {elapsed}s");
+            assert_eq!(h.state().generation, generation);
+            assert_eq!(saved(&h), 149);
+        }
+
+        h.line("tx: 0 submitted, 0 done, 0 failed");
+        s.tick(t + sec(302));
+        assert_eq!(s.snapshot()["channel"], 6);
+        assert_eq!(saved(&h), 0);
+    }
+}
+
+#[test]
+fn quiet_history_cannot_bypass_a_passive_channel_waiting_for_tx() {
+    let (s, h, t) = running("JP", 44, 0);
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
+    h.line("event: peer-sequence 3 6,44,149");
+    h.line("event: channel 44 passive");
+    h.line(r#"{"event":"stats","awdl":0}"#);
+    s.tick(t + sec(2));
+    s.tick(t + sec(93));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 44);
+
+    // Once transmission is allowed, ordinary silence can trigger exploration.
+    h.line("beacon heard on channel 44: transmitting allowed here");
+    s.tick(t + sec(94));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
+fn a_passive_peer_probe_waits_for_tx_evidence_before_rolling_back() {
+    let (s, h, t) = running("US", 44, 0);
+    h.line("event: peer-channel 149");
+    s.tick(t + sec(12));
+    s.tick(t + sec(46));
+    h.line("ready on channel 149");
+    h.line("event: wifi connected");
+    h.line("event: channel 149 passive");
+    h.line(r#"{"event":"stats","awdl":0}"#);
+    s.tick(t + sec(47));
+    s.tick(t + sec(137));
+    assert_eq!(s.snapshot()["channel"], 149);
+    assert_eq!(saved(&h), 44);
+
+    h.line("tx: 0 submitted, 0 done, 0 failed");
+    s.tick(t + sec(138));
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert_eq!(saved(&h), 44);
+}
+
+#[test]
 fn failed_move_rolls_back_and_temporarily_ignores_repeated_hints() {
     let (s, h, t) = running("US", 44, 0);
     h.line("event: peer-channel 149");
@@ -261,6 +328,7 @@ fn a_manual_trial_neither_learns_nor_recovers() {
 fn passive_connected_recovery_requires_both_directions_to_be_idle() {
     for (rx, submitted, done) in [(0, 1, 0), (1, 0, 0), (0, 1, 1)] {
         let (s, h, t) = running("", 149, 0);
+        s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(1));
         h.line("event: channel 149 passive");
         h.line(
             &json!({"event":"stats","awdl":rx,"tx_submitted":submitted,"tx_done":done}).to_string(),
@@ -268,6 +336,9 @@ fn passive_connected_recovery_requires_both_directions_to_be_idle() {
         s.tick(t + sec(1));
         s.tick(t + sec(65));
         assert_eq!(s.snapshot()["channel"], 149);
+        s.tick(t + sec(301));
+        assert_eq!(s.snapshot()["channel"], 149);
+        assert_eq!(saved(&h), 149);
     }
 }
 
