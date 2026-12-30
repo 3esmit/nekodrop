@@ -40,6 +40,7 @@ nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行�
 | Intel Wi-Fi 6E AX211（Panther Lake CNVi） | `E440`（子系统 `0094`） | linux-firmware `sc-a0-gf-a0-100`，MLD | 同时联网与按需 | 🧪 实验性 |
 | Intel AC 9560（`A370`） | `A370` | `iwmradio` | 同时联网（实验性）与按需 | Platinum · 仅 A370。v3.7.3 在路由器 149 信道并发模式下，同一 1.28 GB 文件双向实测通过（iPad→PC 34.8 MiB/s，PC→iPad 21.8 MiB/s），期间 Wi‑Fi 保持连接（ping 12–13 ms）；切回 Windows 后约 21 秒恢复 Wi‑Fi 并联网（按需模式空闲 90 秒交还约 15 秒重连）。v3.8.1 预览版新增跨信道并发，实测路由器 40、AirDrop 44，628 MB 文件双向传输通过。 [#809](../../../pull/809) [#815](../../../pull/815) |
 | Intel AC 9260（`2526`） | `2526` | `iwmradio` | 按需 | 🧪 实验性 |
+| Intel AC 8265（`24FD`） | `24FD` | `iwmradio`（8000 系列，API 36） | 仅按需 | 🧪 已接入后端和固件，但尚未在 8265 实机验证启动、双向 AirDrop 或 Wi‑Fi 归还；完成 Stage 3 测试前保持实验性。 |
 | 8–9 代 Intel 9560（`9DF0`） | `9DF0` | `iwm` 旧式 FH DMA | — | ❌ 暂不支持 |
 
 ---

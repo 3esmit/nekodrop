@@ -115,6 +115,8 @@ public static class CardCatalog
     static readonly AdapterCapabilities IwmCaps = new(true, false, false, 0x2000, SupportsHotMacRotation: false);
     /// <summary>The 9260 stays on demand: Wi-Fi beside AirDrop is only known to work on the 9560.</summary>
     static readonly AdapterCapabilities Iwm9260Caps = IwmCaps with { SupportsConcurrentWifi = false };
+    /// <summary>The 8265 uses the 8000-family API 36/legacy RX path and stays on demand pending hardware validation.</summary>
+    static readonly AdapterCapabilities Iwm8265Caps = IwmCaps with { SupportsConcurrentWifi = false };
 
     /* The card completes no frame that waits for an acknowledgement on 2.4 GHz
      * (mtradio's --test-kinds), and a station's every frame does: 5 GHz only.
@@ -189,6 +191,9 @@ public static class CardCatalog
             ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: true),
         // The same generation as a PCIe card (#777): own firmware, same backend.
         new AdapterProfile("8086", "2526", "Intel", "Wireless-AC 9260 (9000, experimental)", ChipKind.Iwm, Iwm9260Caps,
+            ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: true),
+        // Intel 8265 (8000 family): separate API 36 firmware and legacy RX path; on-demand only.
+        new AdapterProfile("8086", "24FD", "Intel", "Wireless-AC 8265 (8000, experimental)", ChipKind.Iwm, Iwm8265Caps,
             ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: true),
         // Built-in on-demand backend (winawdl's devourer, nekodrop-radio-rtl.exe):
         // monitor and inject only (no station, so Concurrent runs OnDemand), and
@@ -1480,6 +1485,11 @@ public static class CardCatalog
         // Built-in Intel 9560 (8086:A370, 9000-series): experimental, with concurrent Wi-Fi.
         Check(MatchActive(@"PCI\VEN_8086&DEV_2526&SUBSYS_40108086&REV_29\4&1") is { Active: true, Chip: ChipKind.Iwm, FamilyName: "Wireless-AC 9260 (9000, experimental)" },
               "8086:2526 active profile");
+        Check(MatchActive(@"PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1") is
+              { Active: true, Chip: ChipKind.Iwm, FamilyName: "Wireless-AC 8265 (8000, experimental)", Capabilities.SupportsConcurrentWifi: false },
+              "8086:24FD active on-demand profile");
+        Check(MatchActive(@"PCI\VEN_8086&DEV_24FD0&SUBSYS_10108086") is null,
+              "8086:24FD 4-digit device boundary");
         const string iwmId = @"PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10\3&11583659&0&A3";
         var iwm = MatchActive(iwmId);
         Check(iwm is { Active: true, Chip: ChipKind.Iwm, VendorName: "Intel", FamilyName: "Wireless-AC 9560 (9000, experimental)" },

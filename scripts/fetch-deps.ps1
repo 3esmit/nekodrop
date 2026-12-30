@@ -62,6 +62,16 @@ function Get-IwmFirmware {
              (Join-Path $iwmFw (Split-Path $f[0] -Leaf)) $f[1]
   }
   "linux-firmware (Intel 9560 and 9260 / 9000-series) @ $($lfw.Substring(0, 7))"
+
+  $iwm8000Fw = Join-Path $tp 'linux-firmware-iwm8000'
+  New-Item -ItemType Directory -Force $iwm8000Fw | Out-Null
+  Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$lfw/intel/iwlwifi/iwlwifi-8265-36.ucode" `
+           (Join-Path $iwm8000Fw 'iwlwifi-8265-36.ucode') `
+           '1336AFCD028ED094D1FE33893C84C273BB5711BE52970040344A75A12F276D56'
+  Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$lfw/LICENSES/LICENCE.iwlwifi_firmware" `
+           (Join-Path $iwm8000Fw 'LICENCE.iwlwifi_firmware') `
+           '16D5040C7CF851FC693B7542E20870935B99802533EA1BFD231C377A2305E5C5'
+  "linux-firmware (Intel 8265 / 8000-series API 36) @ $($lfw.Substring(0, 7))"
 }
 
 $qcaFirmware = @(
