@@ -650,7 +650,7 @@ impl Supervisor {
                     tx_done,
                     tx_failed,
                 } => {
-                    if s.rt.evidence.observe(*rx_awdl, *tx_submitted, *tx_done) {
+                    if !s.awdl_paused() && s.rt.evidence.observe(*rx_awdl, *tx_submitted, *tx_done) {
                         s.last_awdl_heard = now
                     }
                     // Some backends count A1 matches before filtering by BSSID.

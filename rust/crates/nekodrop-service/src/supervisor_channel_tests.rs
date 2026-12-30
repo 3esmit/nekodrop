@@ -855,6 +855,13 @@ fn restarting_only_awdld_discards_queued_protocol_output_and_old_evidence() {
 fn a_late_ready_cannot_learn_while_the_station_is_retained_or_switching() {
     for phase in ["queued", "switching", "retained"] {
         let (s, h, t) = running("US", 0, 0);
+        // All evidence except a peer hint has arrived before the switch.
+        h.line("ready on channel 44");
+        h.line(r#"{"event":"stats","awdl":1,"tx_done":1}"#);
+        h.line(r#"{"event":"stats","awdl":2,"tx_done":2}"#);
+        s.tick(t + sec(2));
+        assert!(s.lock().rt.evidence.confirmed(true));
+        let heard = s.lock().last_awdl_heard;
         {
             let mut state = s.lock();
             match phase {
@@ -869,11 +876,12 @@ fn a_late_ready_cannot_learn_while_the_station_is_retained_or_switching() {
         for line in [
             "ready on channel 44",
             "event: peer-channel 44",
-            r#"{"event":"stats","awdl":1,"tx_done":1}"#,
-            r#"{"event":"stats","awdl":2,"tx_done":2}"#,
+            r#"{"event":"stats","awdl":3,"tx_done":3}"#,
         ] {
-            s.ingest_radio_line(line, t + sec(2));
+            s.ingest_radio_line(line, t + sec(3));
         }
+        assert_eq!(s.lock().last_awdl_heard, heard, "{phase}");
+        assert_eq!(s.lock().rx_awdl, 3, "diagnostics still reflect the radio");
         assert_eq!(saved(&h), 0, "{phase}");
     }
 }
@@ -999,7 +1007,8 @@ fn quiet_recovery_checks_cooldown_after_the_adapter_remaps_149_to_6() {
     s.tick(t + sec(2));
     s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(2));
     let generation = h.state().generation;
-    // The earlier 149 visit allows quiet recovery before cooldown ends.
+    // The 149 visit makes the quiet condition true at 90 s, but the
+    // mapped target remains on cooldown until 300 s.
     s.tick(t + sec(90));
     s.tick(t + sec(299));
     assert_eq!(h.state().generation, generation);
