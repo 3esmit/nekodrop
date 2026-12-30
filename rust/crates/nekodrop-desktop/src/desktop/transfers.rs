@@ -150,9 +150,18 @@ struct RelayOrigin {
     cleanup: Option<relay_cleanup::Batch>,
 }
 
+// A transfer can outlive its discovery row. Keep its radio state on the job
+// so losing the peer cannot hide a transfer or leave an old /Ask protected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AirSend {
+    Connecting,
+    Offer,
+    Transferring,
+}
+
 struct Outgoing {
     device: String,
-    air_offer: bool,
+    air: Option<AirSend>,
     relay_from: Option<RelayOrigin>,
     items: Vec<String>,
     progress: f64,
@@ -312,8 +321,7 @@ impl Transfers {
     // Match WPF SyncMtaRadioYield. Pending prompts do not own the radio.
     // Derive from all live jobs so one completion cannot unpause another send.
     pub fn radio_activity(&self) -> (bool, bool) {
-        let air = self.peers.iter().any(|p| p.protocol == "airdrop" && p.busy
-            && matches!(p.state.as_str(), "sending" | "finishing"))
+        let air = self.outgoing.values().any(|job| job.air == Some(AirSend::Transferring))
             || self.incoming.values().any(|r| r.protocol == "airdrop" && r.receiving);
         let mta = self.peers.iter().any(|p| worker(&p.protocol) == "mta" && p.busy)
             || self.incoming.values().any(|r| worker(&r.protocol) == "mta");
@@ -510,14 +518,14 @@ impl Transfers {
     }
     pub fn has_air_work(&self) -> bool {
         self.incoming.values().any(|r| r.protocol == "airdrop")
-            || self.peers.iter().any(|p| p.protocol == "airdrop" && p.busy)
+            || self.outgoing.values().any(|job| job.air.is_some())
     }
 
     // An outgoing job is already "asking" while queued or connecting.
     // Only a live /Ask needs the same channel while waiting for a decision.
     pub fn has_air_offer(&self) -> bool {
         self.incoming.values().any(|r| r.protocol == "airdrop" && !r.receiving)
-            || self.outgoing.values().any(|job| job.air_offer)
+            || self.outgoing.values().any(|job| job.air == Some(AirSend::Offer))
     }
 
     pub fn wake_empty_radar(&self, core: &CoreRuntime) {
@@ -703,8 +711,12 @@ impl Transfers {
         for id in ended { self.clear_request(&id); }
         // The supervisor reports failed outgoing jobs before "stopped".
         // Also discard orphaned jobs if we missed the terminal frame.
-        self.outgoing.retain(|_, job| !self.peers.iter().any(|p|
-            p.id == job.device && p.protocol == protocol));
+        self.outgoing.retain(|_, job| {
+            if protocol == "airdrop" {
+                return job.air.is_none();
+            }
+            job.air.is_some() || !self.peers.iter().any(|p| p.id == job.device && p.protocol == protocol)
+        });
         self.peers.retain(|p| p.protocol != protocol);
         self.prune_results();
     }
@@ -1188,15 +1200,28 @@ impl Transfers {
                 let Some(send) = self.outgoing.get_mut(id) else {
                     return Ok(false);
                 };
+                if send.air.is_some() != (protocol == "airdrop") {
+                    return Ok(false);
+                }
+                let state = field(msg, "state");
+                let terminal = matches!(state, "done" | "sent" | "declined" | "failed" | "cancelled");
+                if let Some(phase) = &mut send.air {
+                    *phase = match state {
+                        "asking" if msg["phase"] == "ask" => AirSend::Offer,
+                        "sending" | "finishing" => AirSend::Transferring,
+                        _ => AirSend::Connecting,
+                    };
+                }
                 let Some(p) = self
                     .peers
                     .iter_mut()
                     .find(|p| p.id == send.device && worker(&p.protocol) == protocol)
                 else {
+                    if terminal && send.air.is_some() {
+                        self.outgoing.remove(id);
+                    }
                     return Ok(false);
                 };
-                let state = field(msg, "state");
-                send.air_offer = protocol == "airdrop" && state == "asking" && msg["phase"] == "ask";
                 if let Some(done) = msg["done"].as_u64().or_else(|| msg["sent"].as_u64()) {
                     if state == "sending" {
                         send.meter.update(done, Instant::now());
@@ -1208,10 +1233,7 @@ impl Transfers {
                     }
                 }
                 p.state = if state == "done" { "sent" } else { state }.into();
-                if matches!(
-                    p.state.as_str(),
-                    "sent" | "declined" | "failed" | "cancelled"
-                ) {
+                if terminal {
                     p.busy = false;
                     let mut send = self.outgoing.remove(id).expect("active transfer");
                     let count = send.items.len();
@@ -1372,7 +1394,7 @@ impl Transfers {
                         id,
                         Outgoing {
                             device: key,
-                            air_offer: false,
+                            air: (p.protocol == "airdrop").then_some(AirSend::Connecting),
                             relay_from: relay_from.take(),
                             items: files.clone(),
                             progress: 0.,
@@ -1616,17 +1638,21 @@ mod transfer_parity {
         tr.event(core, &json!({"protocol":"airdrop","data":data})).unwrap();
     }
 
+    fn queue_air(tr: &mut Transfers, id: &str) {
+        let mut peer = PeerDevice::new(id, id, "airdrop");
+        peer.busy = true;
+        peer.state = "asking".into();
+        tr.peers.push(peer);
+        tr.outgoing.insert(id.into(), Outgoing {
+            device: id.into(), air: Some(AirSend::Connecting), items: vec!["a.txt".into()],
+            relay_from: None, progress: 0., armed: None, meter: Meter::default(),
+        });
+    }
+
     #[test]
     fn only_live_air_offers_hold_the_channel_across_retries_and_parallel_requests() {
         with_airdrop(|core, tr| {
-            let mut p = PeerDevice::new("phone", "phone", "airdrop");
-            p.busy = true;
-            p.state = "asking".into();
-            tr.peers.push(p);
-            tr.outgoing.insert("tx".into(), Outgoing {
-                device:"phone".into(), air_offer:false, items:vec!["a.txt".into()], relay_from:None,
-                progress:0., armed:None, meter:Meter::default(),
-            });
+            queue_air(tr, "tx");
             let phase = |tr: &mut Transfers, phase: &str| {
                 air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":phase}));
             };
@@ -1646,6 +1672,82 @@ mod transfer_parity {
             phase(tr, "ask");
             air(core, tr, json!({"event":"send","id":"tx","state":"sending","done":0}));
             assert!(!tr.has_air_offer() && tr.radio_activity().0);
+        });
+    }
+
+    #[test]
+    fn air_send_tracks_retry_and_terminal_even_after_the_peer_row_disappears() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+            tr.peers.clear();
+            tr.event(core, &json!({"protocol":"mta","data":{
+                "event":"send","id":"tx","state":"failed"
+            }})).unwrap();
+            assert!(tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"connect"}));
+            assert!(!tr.has_air_offer() && tr.has_air_work());
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+            assert!(tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"sending"}));
+            assert!(tr.radio_activity().0 && !tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"failed"}));
+            assert!(tr.finished() && !tr.radio_activity().0 && !tr.has_air_work());
+        });
+    }
+
+    #[test]
+    fn air_stop_or_next_ready_clears_a_missed_terminal_without_a_peer_row() {
+        with_airdrop(|core, tr| {
+            for stopped in [true, false] {
+                queue_air(tr, "tx");
+                air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+                tr.peers.clear();
+                tr.clear_worker("xiaomi-lyra");
+                assert!(tr.has_air_offer());
+                if stopped {
+                    tr.air_stopped();
+                } else {
+                    air(core, tr, json!({"event":"ready"}));
+                }
+                assert!(tr.finished() && !tr.has_air_offer());
+            }
+        });
+    }
+
+    #[test]
+    fn air_offer_expiry_releases_only_the_matching_request() {
+        with_airdrop(|core, tr| {
+            for id in ["rx1", "rx2"] {
+                air(core, tr, json!({"event":"asked","id":id,"sender":id,"waits":true}));
+            }
+            air(core, tr, json!({"event":"answered","id":"rx1","how":"expired"}));
+            assert!(!tr.incoming.contains_key("rx1") && tr.has_air_offer());
+            air(core, tr, json!({"event":"answered","id":"rx2","how":"left"}));
+            assert!(tr.finished() && !tr.has_air_offer() && !tr.has_air_work());
+        });
+    }
+
+    #[test]
+    fn radio_yield_tracks_parallel_airdrop_jobs_and_mta() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "a");
+            queue_air(tr, "b");
+            tr.peers.push(PeerDevice::new("c", "c", "mta2"));
+            assert_eq!(tr.radio_activity(), (false, false));
+            air(core, tr, json!({"event":"send","id":"a","state":"asking","phase":"ask"}));
+            air(core, tr, json!({"event":"send","id":"b","state":"asking","phase":"connect"}));
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            air(core, tr, json!({"event":"send","id":"a","state":"sending"}));
+            assert_eq!(tr.radio_activity(), (true, false));
+            air(core, tr, json!({"event":"send","id":"b","state":"finishing"}));
+            air(core, tr, json!({"event":"send","id":"a","state":"sent"}));
+            tr.peers[2].busy = true;
+            assert_eq!(tr.radio_activity(), (true, true));
+            air(core, tr, json!({"event":"send","id":"b","state":"sent"}));
+            assert_eq!(tr.radio_activity(), (false, true));
+            tr.peers[2].busy = false;
+            assert_eq!(tr.radio_activity(), (false, false));
         });
     }
 
@@ -1838,7 +1940,7 @@ mod transfer_parity {
                 p.busy = true;
                 tr.peers.push(p);
                 tr.outgoing.insert("tx".into(), Outgoing {
-                    device:"phone".into(), air_offer:false, items:vec!["a.txt".into()], relay_from:None,
+                    device:"phone".into(), air:Some(AirSend::Connecting), items:vec!["a.txt".into()], relay_from:None,
                     progress:0., armed:None, meter:Meter::default(),
                 });
                 let before = Instant::now();
@@ -1901,7 +2003,7 @@ mod transfer_parity {
             }
             x.outgoing.insert("job".into(), Outgoing {
                 device: "test".into(),
-                air_offer: false,
+                air: Some(AirSend::Connecting),
                 relay_from: Some(RelayOrigin { from: "Tablet".into(), cleanup }),
                 items, progress: 0., armed: None, meter: Meter::default(),
             });
@@ -1988,7 +2090,7 @@ mod transfer_parity {
             "job".into(),
             Outgoing {
                 device: "test".into(),
-                air_offer: false,
+                air: Some(AirSend::Connecting),
                 relay_from: None,
                 items: vec!["a.txt".into(), "b.txt".into()],
                 progress: 0.,
@@ -2008,28 +2110,6 @@ mod transfer_parity {
             .iter()
             .any(|r| r.status == "failed" && r.paths == ["a.txt"]));
     }
-}
-
-#[test]
-fn radio_yield_tracks_parallel_airdrop_jobs_and_mta() {
-    let mut tr = Transfers::default();
-    for (id, protocol) in [("a","airdrop"),("b","airdrop"),("c","mta2")] {
-        tr.peers.push(PeerDevice::new(id,id,protocol));
-    }
-    tr.peers[0].busy = true;
-    tr.peers[0].state = "asking".into();
-    assert_eq!(tr.radio_activity(), (false,false));
-    tr.peers[0].state = "sending".into();
-    assert_eq!(tr.radio_activity(), (true,false));
-    tr.peers[1].busy = true;
-    tr.peers[1].state = "finishing".into();
-    tr.peers[0].busy = false;
-    tr.peers[2].busy = true;
-    assert_eq!(tr.radio_activity(), (true,true));
-    tr.peers[1].busy = false;
-    assert_eq!(tr.radio_activity(), (false,true));
-    tr.peers[2].busy = false;
-    assert_eq!(tr.radio_activity(), (false,false));
 }
 
 #[test]

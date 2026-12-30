@@ -922,15 +922,16 @@ fn search_lifetime_is_not_receiver_lifetime() {
     assert!(b.should_stop(true, now)); // explicit short discovery
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum AirActivity {
+    #[default]
     Idle,
     Connecting,
     Offer,
     Transferring,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AirNotice {
     Panel,
     Connect,
@@ -966,6 +967,65 @@ fn air_notice(
         (Offer | Transferring, Offer | Transferring) => heartbeat.then_some(Active(true)),
         (_, Offer | Transferring) => Some(Active(true)),
     }
+}
+
+#[derive(Default)]
+struct AirReporter {
+    reported: AirActivity,
+    retry: Option<(AirActivity, AirNotice)>,
+}
+
+impl AirReporter {
+    fn notice(
+        &self,
+        current: AirActivity,
+        finished: bool,
+        heartbeat: bool,
+        panel: bool,
+    ) -> Option<AirNotice> {
+        // Retry the latest activity, never a stale offer. Completion is an
+        // edge: another protocol may change finished() while the FIFO is full.
+        if let Some((previous, notice)) = self.retry {
+            if matches!((previous, current), (AirActivity::Idle, AirActivity::Idle))
+                && matches!(notice, AirNotice::TransferDone | AirNotice::Active(false))
+            {
+                return Some(notice);
+            }
+            return air_notice(previous, current, finished, true, panel);
+        }
+        air_notice(self.reported, current, finished, heartbeat, panel)
+    }
+
+    fn record(&mut self, current: AirActivity, notice: Option<AirNotice>, queued: bool) {
+        if queued {
+            self.reported = current;
+            self.retry = None;
+        } else {
+            self.retry = notice.map(|n| (current, n));
+        }
+    }
+}
+
+#[test]
+fn a_full_queue_retries_current_air_activity_and_preserves_completion() {
+    use AirActivity::*;
+    use AirNotice::*;
+    let mut air = AirReporter::default();
+    air.record(Connecting, Some(Connect), true);
+    air.record(Offer, Some(Active(true)), false);
+    assert!(matches!(air.reported, Connecting));
+    assert_eq!(air.notice(Offer, false, false, false), Some(Active(true)));
+    assert_eq!(air.notice(Connecting, false, false, false), Some(Connect));
+    air.record(Transferring, Some(Active(true)), false);
+    assert_eq!(air.notice(Idle, true, false, true), Some(TransferDone));
+    air.record(Idle, Some(TransferDone), false);
+    assert_eq!(air.notice(Idle, false, false, true), Some(TransferDone));
+    assert_eq!(air.notice(Offer, false, false, false), Some(Active(true)));
+    air.record(Idle, Some(TransferDone), true);
+    assert_eq!(air.notice(Idle, true, false, true), None);
+    air.record(Transferring, Some(Active(true)), true);
+    air.record(Idle, Some(Active(false)), false);
+    assert_eq!(air.notice(Idle, true, false, false), Some(Active(false)));
 }
 
 #[test]
@@ -1120,7 +1180,7 @@ async fn run(
     }
     let mut yielded = std::collections::HashSet::<String>::new();
     let mut beacon_room = beacon_room::BeaconRoom::default();
-    let mut air_activity = AirActivity::Idle;
+    let mut air_reporter = AirReporter::default();
     let mut mtav1_hold = false;
     let mut requests = tokio::task::JoinSet::new();
     let mut recent = TransferTrace::default();
@@ -1233,7 +1293,6 @@ async fn run(
             if s.mcp.enabled{access.observe(v);}
         }
         let mut heartbeat = false;
-        let mut reconnected = false;
         match input {
             Input::Identity(automatic,changed,pending)=>{
                 identity_dir=nekodrop_core::appleid::AppleIdentity::default_out_dir();
@@ -2010,15 +2069,15 @@ async fn run(
                     s.online = !s.protocols.is_empty();
                     heartbeat = counter % 250 == 1;
                 }
-                reconnected = connection.as_mut().is_some_and(service_reconnected);
-                heartbeat |= reconnected;
                 if history {
                     s.history = Arc::new(d.core.history());
                     history = false;
                     dirty = true
                 }
                 // Skip the transfer scans on an otherwise idle 40 ms tick.
-                if !dirty && !heartbeat {
+                if !dirty && !heartbeat && air_reporter.retry.is_none()
+                    && !connection.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(false))
+                {
                     continue;
                 }
                 if dirty {
@@ -2132,7 +2191,13 @@ async fn run(
             }
         }
         let (air, mta_busy) = tr.radio_activity();
-        if let Some(link) = d.core.service_link() {
+        let reconnected = connection.as_mut().is_some_and(service_reconnected);
+        let link = d.core.service_link().filter(|l| l.is_connected());
+        if reconnected || link.is_none() {
+            // A new pipe owns no lease. Don't retry an old transfer-done.
+            air_reporter = AirReporter::default();
+        }
+        if let Some(link) = link {
             let current = if air {
                 AirActivity::Transferring
             } else if tr.has_air_offer() {
@@ -2142,14 +2207,16 @@ async fn run(
             } else {
                 AirActivity::Idle
             };
-            match air_notice(air_activity, current, tr.finished(), heartbeat, browse.panel) {
-                Some(AirNotice::Panel) => { link.touch().await; }
-                Some(AirNotice::Connect) => { link.touch_airdrop_connecting().await; }
-                Some(AirNotice::Active(active)) => { link.touch_airdrop(active).await; }
-                Some(AirNotice::TransferDone) => { link.transfer_done().await; }
-                None => {}
-            }
-            air_activity = current;
+            let notice =
+                air_reporter.notice(current, tr.finished(), heartbeat || reconnected, browse.panel);
+            let queued = match notice {
+                Some(AirNotice::Panel) => link.touch().await,
+                Some(AirNotice::Connect) => link.touch_airdrop_connecting().await,
+                Some(AirNotice::Active(active)) => link.touch_airdrop(active).await,
+                Some(AirNotice::TransferDone) => link.transfer_done().await,
+                None => true,
+            };
+            air_reporter.record(current, notice, queued);
             if reconnected && browse.panel {
                 link.set_panel_visible(true).await;
             }
