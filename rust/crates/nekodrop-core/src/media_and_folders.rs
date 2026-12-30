@@ -902,9 +902,8 @@ impl SendRules {
             "same_name" => "send.sameNameShort",
             "unreadable" => "send.unreadableShort",
             "receiver_changed" | "gone" => "send.reselect",
-            // Older AirDrop workers also report ambiguous final HTTP replies
-            // as refused. Do not tell the sender it is safe to resend.
-            "upload_refused" | "unconfirmed" => "send.unconfirmed",
+            "upload_refused" => "send.notDelivered",
+            "unconfirmed" => "send.unconfirmed",
             "mta_v1_receive_only" => "dev.mtaV1",
             "mtav1_concurrent" => "mtav1.concurrentHint",
             _ => "send.genericFailure",
@@ -1455,7 +1454,6 @@ mod tests {
         assert_eq!(size_err.kind, SendProblemKind::TooLarge);
 
         // Engine failure keys & URL name shortening.
-        assert_eq!(SendRules::failure_status_key("upload_refused"), "send.unconfirmed");
         assert_eq!(SendRules::failure_status_key("mta_v1_receive_only"), "dev.mtaV1");
         assert_eq!(
             SendRules::failure_status_key("mtav1_concurrent"),

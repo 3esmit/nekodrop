@@ -1279,10 +1279,13 @@ impl Transfers {
                     } else {
                         let reason = field(msg, "reason");
                         if p.state == "failed" {
-                            let key =
-                                nekodrop_core::media_and_folders::SendRules::failure_status_key(
-                                    reason,
-                                );
+                            // This worker also calls ambiguous final HTTP replies
+                            // refused. Only an early rejection proves non-delivery.
+                            let key = if reason == "upload_refused" && msg["phase"] != "upload" {
+                                "send.unconfirmed"
+                            } else {
+                                nekodrop_core::media_and_folders::SendRules::failure_status_key(reason)
+                            };
                             let text = if key == "send.genericFailure" {
                                 if reason.is_empty() {
                                     L::t("send.failedTitle")
@@ -1372,8 +1375,8 @@ impl Transfers {
         let mut errors = vec![];
         for key in devices {
             // A rediscovered row may no longer carry the original busy flag.
-            if self.outgoing.values().any(|job| job.air.is_some() && job.device == key) {
-                errors.push(key);
+            if let Some(job) = self.outgoing.values().find(|job| job.air.is_some() && job.device == key) {
+                errors.push(format!("{}: {}", job.peer_name, L::t("link.busy")));
                 continue;
             }
             if self.service_concurrent
@@ -1742,12 +1745,33 @@ mod transfer_parity {
     }
 
     #[test]
+    fn upload_refusal_distinguishes_an_early_rejection_from_a_missing_receipt() {
+        for (phase, key) in [
+            ("upload", "send.notDelivered"),
+            ("receipt", "send.unconfirmed"),
+            ("", "send.unconfirmed"),
+        ] {
+            with_airdrop(|core, tr| {
+                queue_air(tr, "tx");
+                let mut event = json!({"event":"send","id":"tx","state":"failed","reason":"upload_refused"});
+                if !phase.is_empty() {
+                    event["phase"] = json!(phase);
+                }
+                air(core, tr, event);
+                assert_eq!(tr.outcomes["tx"], L::t("send.failed") + &L::t(key));
+                assert_eq!(core.history()[0].error, "upload_refused");
+                assert!(tr.finished() && !tr.has_air_work());
+            });
+        }
+    }
+
+    #[test]
     fn a_rediscovered_target_cannot_duplicate_a_live_job_or_lose_its_receipt() {
         with_airdrop(|core, tr| {
             queue_air(tr, "tx");
             tr.peers[0] = PeerDevice::new("tx", "new name", "airdrop");
             let duplicate = tr.send(core, vec!["b.txt".into()], vec!["tx".into()]);
-            assert_eq!(duplicate.unwrap_err(), "tx");
+            assert_eq!(duplicate.unwrap_err(), format!("Phone: {}", L::t("link.busy")));
             assert_eq!(tr.outgoing.len(), 1);
             tr.peers.clear();
             air(core, tr, json!({"event":"send","id":"tx","state":"sent","done":80}));
