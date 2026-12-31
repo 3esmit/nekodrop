@@ -2270,6 +2270,31 @@ fn failed_vendor_code10_stays_blocked_after_service_restart() {
     );
 }
 
+#[cfg_attr(test, test)]
+fn manual_wpa2_join_keeps_mixed_group_support() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
+    boot(&s, &h, t);
+    let connect = json!({
+        "do":"wifi-connect",
+        "ssid":"Office",
+        "password":"a secret",
+        "hidden":true
+    });
+    assert_eq!(s.dispatch(1, &connect, t)[0]["error"], "");
+    h.line(
+        r#"{"event":"bss","ssid_hex":"4F6666696365","channel":36,"dbm":-50,"security":"wpa2-psk","bssid":"10:00:00:00:00:01"}"#,
+    );
+    h.line(r#"{"event":"scan","state":"done"}"#);
+    s.tick(t);
+    let state = s.lock();
+    let net = state.rt.net.as_ref().unwrap();
+    assert_eq!(net.security, "wpa2-psk");
+    assert!(matches!(
+        net.windows_wpa,
+        Some(crate::wlan::WindowsWpa::RsnCcmp)
+    ));
+}
+
 #[test]
 fn failed_vendor_code10_cannot_be_bypassed_by_passive_reopen() {
     let (s, h, t) = setup(
@@ -3906,6 +3931,7 @@ pub fn selftest() {
     wifi_statistics_keep_the_connection();
     commands();
     manual_join();
+    manual_wpa2_join_keeps_mixed_group_support();
     rtl_fragmented_dma();
     retry_and_cancel();
     control_contract()

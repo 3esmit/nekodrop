@@ -243,6 +243,7 @@ impl SupervisorInner {
                 wapi,
             )
         }
+        let windows_wpa = crate::wlan::manual_windows_wpa(&security);
         self.rt.net = Some(WlanNetwork {
             ssid: ssid.into(),
             bssid: ap.bssid,
@@ -251,7 +252,7 @@ impl SupervisorInner {
             windows_gcmp256: false,
             eap_profile: None,
             wep: None,
-            windows_wpa: None,
+            windows_wpa,
             passphrase: pass,
             psk_hex: psk,
             open,
