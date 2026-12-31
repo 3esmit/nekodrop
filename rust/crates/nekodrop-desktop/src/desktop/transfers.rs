@@ -244,23 +244,6 @@ fn family(protocol: &str) -> &str {
         p => p,
     }
 }
-// Presentation only. Some camera senders identify themselves as a Mac
-// for compatibility (zr-airdrop uses Nikon ZR + MacBookPro18,1).
-fn camera_sender(name: &str, model: &str) -> bool {
-    fn nikon_z(s: &str) -> bool {
-        let compact: String = s.chars().filter(|&c| !matches!(c, ' ' | '-' | '_'))
-            .map(|c| c.to_ascii_lowercase()).collect();
-        matches!(compact.as_str(), "nikonzr" | "nikonzf" | "nikonzfc" |
-            "nikonz5" | "nikonz5ii" | "nikonz6" | "nikonz6ii" | "nikonz6iii" |
-            "nikonz7" | "nikonz7ii" | "nikonz8" | "nikonz9" | "nikonz30" |
-            "nikonz50" | "nikonz50ii")
-    }
-    let model = model.trim().to_ascii_lowercase();
-    if model.starts_with("iphone") || model.starts_with("ipad") { return false; }
-    matches!(model.as_str(), "camera" | "digital camera" | "digitalcamera")
-        || nikon_z(&model) || nikon_z(name)
-}
-
 fn worker(protocol: &str) -> &str {
     match protocol {
         "mta2" => "mta",
@@ -634,8 +617,10 @@ impl Transfers {
                     "receiving":info.receiving,"receiveProgressKnown":info.total>0,"totalBytes":info.total}))
             });
             let model=p.model.to_lowercase();
-            let camera = p.protocol == "airdrop" && (camera_sender(&p.name, &p.model)
-                || p.ask.as_ref().is_some_and(|req| camera_sender(&req.sender, &req.model)));
+            // Display only. The ZR advertises a MacBook compatibility model.
+            let sender = p.ask.as_ref().map(|a| a.sender.as_str())
+                .filter(|name| !name.is_empty()).unwrap_or(&p.name);
+            let camera = p.protocol == "airdrop" && sender == "Nikon ZR";
             let kind=if camera {"camera"} else if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
                 else if model.contains("desktop")||model.contains("windows")||model.contains("imac"){"desktop"}else{"phone"};
             let mut status=match p.state.as_str(){
@@ -1989,11 +1974,21 @@ mod transfer_parity {
 
     #[test]
     fn camera_asks_override_compatibility_model_only_for_display() {
-        assert!(camera_sender("NIKON Z f", "MacBookPro18,1"));
-        assert!(camera_sender("Studio", "Nikon Z 6III"));
-        assert!(camera_sender("Studio", "Digital Camera"));
-        assert!(!camera_sender("Camera Roll", "MacBookPro18,1"));
-        assert!(!camera_sender("Nikon ZR", "iPhone16,1"));
+        for (protocol, name, model, expected) in [
+            ("airdrop", "Nikon ZR", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon ZR", "", "camera"),
+            ("airdrop", "Nikon ZR", "iPhone16,1", "camera"),
+            ("airdrop", "Nikon ZR Pro", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Nikon Z f", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Studio", "Nikon ZR", "phone"),
+            ("localsend", "Nikon ZR", "Windows", "desktop"),
+        ] {
+            let mut tr = Transfers::default();
+            let mut peer = PeerDevice::new("fixture", name, protocol);
+            peer.model = model.into();
+            tr.peers.push(peer);
+            assert_eq!(tr.devices(&Settings::default())[0]["deviceKind"], expected);
+        }
         with_airdrop(|core, tr| {
             air(core, tr, json!({"event":"asked","id":"rx","sender":"Nikon ZR",
                 "model":"MacBookPro18,1","waits":true}));
