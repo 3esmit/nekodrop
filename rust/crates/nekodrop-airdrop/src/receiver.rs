@@ -473,7 +473,7 @@ impl Receiving {
                 .unwrap_or_else(|| hex::encode(rand::random::<[u8; 6]>()));
             let svc = mdns::Service::new(
                 SERVICE_TYPE,
-                &service_id,
+                &name,
                 &format!("{service_id}.local"),
                 address,
                 port,
