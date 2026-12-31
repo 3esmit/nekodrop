@@ -244,6 +244,23 @@ fn family(protocol: &str) -> &str {
         p => p,
     }
 }
+// Presentation only. Some camera senders identify themselves as a Mac
+// for compatibility (zr-airdrop uses Nikon ZR + MacBookPro18,1).
+fn camera_sender(name: &str, model: &str) -> bool {
+    fn nikon_z(s: &str) -> bool {
+        let compact: String = s.chars().filter(|&c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_lowercase()).collect();
+        matches!(compact.as_str(), "nikonzr" | "nikonzf" | "nikonzfc" |
+            "nikonz5" | "nikonz5ii" | "nikonz6" | "nikonz6ii" | "nikonz6iii" |
+            "nikonz7" | "nikonz7ii" | "nikonz8" | "nikonz9" | "nikonz30" |
+            "nikonz50" | "nikonz50ii")
+    }
+    let model = model.trim().to_ascii_lowercase();
+    if model.starts_with("iphone") || model.starts_with("ipad") { return false; }
+    matches!(model.as_str(), "camera" | "digital camera" | "digitalcamera")
+        || nikon_z(&model) || nikon_z(name)
+}
+
 fn worker(protocol: &str) -> &str {
     match protocol {
         "mta2" => "mta",
@@ -617,7 +634,9 @@ impl Transfers {
                     "receiving":info.receiving,"receiveProgressKnown":info.total>0,"totalBytes":info.total}))
             });
             let model=p.model.to_lowercase();
-            let kind=if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
+            let camera = p.protocol == "airdrop" && (camera_sender(&p.name, &p.model)
+                || p.ask.as_ref().is_some_and(|req| camera_sender(&req.sender, &req.model)));
+            let kind=if camera {"camera"} else if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
                 else if model.contains("desktop")||model.contains("windows")||model.contains("imac"){"desktop"}else{"phone"};
             let mut status=match p.state.as_str(){
                 "sending"|"finishing"=>send.map_or_else(||percent("send.sending",pct),|v|v.meter.label(percent("send.sending",pct),s.show_transfer_speed&&p.state=="sending")),
@@ -1965,6 +1984,24 @@ mod transfer_parity {
             air(core, tr, json!({"event":"stored","id":"rx","names":["a.txt"]}));
             assert!(!tr.has_air_work());
             assert!(tr.peers[0].ask.is_none());
+        });
+    }
+
+    #[test]
+    fn camera_asks_override_compatibility_model_only_for_display() {
+        assert!(camera_sender("NIKON Z f", "MacBookPro18,1"));
+        assert!(camera_sender("Studio", "Nikon Z 6III"));
+        assert!(camera_sender("Studio", "Digital Camera"));
+        assert!(!camera_sender("Camera Roll", "MacBookPro18,1"));
+        assert!(!camera_sender("Nikon ZR", "iPhone16,1"));
+        with_airdrop(|core, tr| {
+            air(core, tr, json!({"event":"asked","id":"rx","sender":"Nikon ZR",
+                "model":"MacBookPro18,1","waits":true}));
+            let rows = tr.devices(&Settings::default());
+            assert_eq!(rows[0]["deviceKind"], "camera");
+            assert_eq!(rows[0]["ask"]["model"], "MacBookPro18,1");
+            assert_eq!(rows[0]["protocol"], "airdrop");
+            assert_eq!(rows[0]["forAsk"], true);
         });
     }
 
