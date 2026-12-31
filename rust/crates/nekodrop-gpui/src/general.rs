@@ -20,6 +20,8 @@ pub struct General {
     pub font_search: Option<Entity<input::Edit>>,
     pub font_scroll: UniformListScrollHandle,
     pub scanning_fonts: bool,
+    font_query: String,
+    pub font_rows: std::rc::Rc<Vec<(String, String)>>,
 }
 
 fn combo(key: &str, m: Modifiers) -> Option<String> {
@@ -242,19 +244,30 @@ impl Ui {
                 if self.language_open == Some(2) { TINT } else { skin::DIALOG })
                 .child(txt(12., 16., 226., fonts::label(saved), 12., INK))
                 .child(icon(248., 16., "\u{e70d}", 9., SUB)),
-            94518, cx, |s, _, cx| {
-                let search = input::Edit::named(cx, String::new(), false, L::t("set.uiFont"));
-                search.update(cx, |e, _| {
-                    e.hint = Some(pages::field_hint("set.uiFont"));
+            94518, cx, |s, win, cx| {
+                let search = input::Edit::named(cx, String::new(), false, L::t("set.searchFonts"));
+                search.update(cx, |e, cx| {
+                    e.hint = Some(pages::field_hint("set.searchFonts"));
+                    e.search_header = true;
+                    if let Some(focus) = &e.focus { win.focus(focus, cx); }
                     e.limit = Some(128);
                 });
-                cx.observe(&search, |s, _, cx| {
-                    s.prefs.general.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.observe(&search, |s, field, cx| {
+                    let prefs = &mut s.prefs.general;
+                    if prefs.font_search.as_ref() != Some(&field) || prefs.scanning_fonts { return; }
+                    // Focus and caret changes also notify. Keep the user's
+                    // scroll position unless the filter actually changed.
+                    let query = field.read(cx).text.trim().to_lowercase();
+                    if prefs.font_query == query { return; }
+                    prefs.font_rows = std::rc::Rc::new(fonts::choices(&query));
+                    prefs.font_query = query;
+                    prefs.font_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }).detach();
                 let prefs = &mut s.prefs.general;
                 prefs.font_scroll = UniformListScrollHandle::default();
                 prefs.font_search = Some(search.clone());
+                prefs.font_rows = Default::default();
                 prefs.scanning_fonts = true;
                 s.language_open = Some(2);
                 let scan = cx.background_executor().spawn(async { fonts::scan() });
@@ -269,8 +282,10 @@ impl Ui {
                         prefs.scanning_fonts = false;
                         if fonts::activate(&s.state.ui_font) { cx.refresh_windows(); }
                         let current = prefs.ui_font.as_ref().unwrap_or(&s.state.ui_font);
-                        if search.read(cx).text.is_empty()
-                            && let Some(i) = fonts::choices("").iter().position(|(name,_)| name == current)
+                        prefs.font_query = search.read(cx).text.trim().to_lowercase();
+                        prefs.font_rows = std::rc::Rc::new(fonts::choices(&prefs.font_query));
+                        if prefs.font_query.is_empty()
+                            && let Some(i) = prefs.font_rows.iter().position(|(name,_)| name == current)
                         {
                             prefs.font_scroll.scroll_to_item(i, ScrollStrategy::Center);
                         }
