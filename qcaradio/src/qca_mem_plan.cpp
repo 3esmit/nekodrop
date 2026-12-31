@@ -102,7 +102,16 @@ MemPlanResult plan_wlfw_memory(std::span<const WcnWlfwMemory> reqs, IContigAlloc
       return res;
     }
 
-    const size_t align = wlfw_segment_align(req.size, policy);
+    /* WCN7850 hw2.0 rejects > 512 KiB single-segment RESPOND_MEM bases that are only
+     * 64 KiB aligned (SYSERR err=0x0006000D in cmnos_thread_patch.c on unfragmented
+     * high-RAM hosts). Upgrade > 512 KiB segments under Align64K to power-of-2
+     * alignment (matching OpenBSD qwz(4) / Linux dma_alloc_coherent); fragmented hosts
+     * still fall through to target_mem_delayed (<= 512 KiB chunks with 64 KiB align). */
+    const AlignPolicy seg_policy =
+        (policy == AlignPolicy::Align64K && req.size > kDelayedMemChunkLimit)
+            ? AlignPolicy::AlignPow2
+            : policy;
+    const size_t align = wlfw_segment_align(req.size, seg_policy);
     uint64_t pa = 0;
     const bool ok = allocator.alloc(req.size, align, pa);
     if (!ok || (pa & (align - 1u)) != 0u || pa + req.size > dma_limit) {

@@ -46,6 +46,15 @@
     "unsupported-board"
   ],
   [
+    "PCI\\VEN_17CB&DEV_1107&SUBSYS_E0E617AA&REV_01",
+    "listed",
+    "WCN7850 (FastConnect 7800)"
+  ],
+  [
+    "PCI\\VEN_17CB&DEV_1107&SUBSYS_E0E717AA&REV_01",
+    "unsupported-board"
+  ],
+  [
     "PCI\\VEN_17CB&DEV_1107",
     "need-board"
   ],

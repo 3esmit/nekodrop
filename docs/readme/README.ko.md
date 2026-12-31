@@ -192,6 +192,7 @@
 | **Intel** | `iwmradio` | AC 9260 · Thunder Peak<br><sub>8086:2526</sub> | 온디맨드 | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>[#777](https://github.com/zheznanohana/nekodrop/issues/777)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | 온디맨드 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · 80001EAC</sub> | 온디맨드 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#743](https://github.com/zheznanohana/nekodrop/issues/743)</sub> |
+| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0E617AA</sub> | 온디맨드 | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 
 **[지원 현황 및 테스트 ↗](https://nekodrop.studiozhe.com/cards/?lang=ko)** · 지원됨 / 개발 중 / 미지원 · 2026-12-26
 <!-- cards:end -->

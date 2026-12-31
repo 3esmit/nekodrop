@@ -192,6 +192,7 @@ Usa la tarjeta PCIe / CNVi integrada en tu portátil o PC — sin adaptador USB 
 | **Intel** | `iwmradio` | AC 9260 · Thunder Peak<br><sub>8086:2526</sub> | Bajo demanda | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>[#777](https://github.com/zheznanohana/nekodrop/issues/777)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | Bajo demanda | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · 80001EAC</sub> | Bajo demanda | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#743](https://github.com/zheznanohana/nekodrop/issues/743)</sub> |
+| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0E617AA</sub> | Bajo demanda | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 
 **[Compatibilidad y pruebas ↗](https://nekodrop.studiozhe.com/cards/?lang=es)** · Compatibles / En desarrollo / Sin soporte · 2026-12-26
 <!-- cards:end -->

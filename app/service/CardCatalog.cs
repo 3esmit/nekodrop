@@ -344,6 +344,7 @@ public static class CardCatalog
     [
         @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B",
         @"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC",
+        @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA",
     ];
     /// <summary>The listed WCN7850 board ID <paramref name="instanceId"/> belongs to, or null.</summary>
     internal static string? Wcn7850VerifiedSubsysId(string instanceId) =>
@@ -947,6 +948,12 @@ public static class CardCatalog
               "manual wcn7850 board 80001EAC profile");
         Check(Wcn7850VerifiedSubsysId(qca1Eac + @"&REV_01\4&1") == qca1Eac, "80001EAC must keep its own binding ID");
         Check(MatchActive(@"PCI\VEN_17CB&DEV_1107&SUBSYS_80011EAC&REV_01\4&1") is null, "sibling board 80011EAC must not be taken");
+        const string qca17Aa = @"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E617AA";
+        Check(qca is not null && MatchActive(qca17Aa + @"&REV_01\4&1") == qca, "17CB:1107 board E0E617AA not taken");
+        Check(ManualProfile(qca17Aa, "wcn7850") is { Chip: ChipKind.QcaWcn7850, RadioFamily: null },
+              "manual wcn7850 board E0E617AA profile");
+        Check(Wcn7850VerifiedSubsysId(qca17Aa + @"&REV_01\4&1") == qca17Aa, "E0E617AA must keep its own binding ID");
+        Check(MatchActive(@"PCI\VEN_17CB&DEV_1107&SUBSYS_E0E717AA&REV_01\4&1") is null, "sibling board E0E717AA must not be taken");
         Check(ManualProfile(@"PCI\VEN_17CB&DEV_1107", "wcn7850") is null,
               "manual wcn7850 rejects bare 17CB:1107 without verified subsystem");
         Check(ManualProfile(@"PCI\VEN_17CB&DEV_1107&SUBSYS_12341028", "wcn7850") is null,
