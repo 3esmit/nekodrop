@@ -617,7 +617,11 @@ impl Transfers {
                     "receiving":info.receiving,"receiveProgressKnown":info.total>0,"totalBytes":info.total}))
             });
             let model=p.model.to_lowercase();
-            let kind=if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
+            // Display only. The ZR advertises a MacBook compatibility model.
+            let sender = p.ask.as_ref().map(|a| a.sender.as_str())
+                .filter(|name| !name.is_empty()).unwrap_or(&p.name);
+            let camera = p.protocol == "airdrop" && sender == "Nikon ZR";
+            let kind=if camera {"camera"} else if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
                 else if model.contains("desktop")||model.contains("windows")||model.contains("imac"){"desktop"}else{"phone"};
             let mut status=match p.state.as_str(){
                 "sending"|"finishing"=>send.map_or_else(||percent("send.sending",pct),|v|v.meter.label(percent("send.sending",pct),s.show_transfer_speed&&p.state=="sending")),
@@ -1965,6 +1969,34 @@ mod transfer_parity {
             air(core, tr, json!({"event":"stored","id":"rx","names":["a.txt"]}));
             assert!(!tr.has_air_work());
             assert!(tr.peers[0].ask.is_none());
+        });
+    }
+
+    #[test]
+    fn camera_asks_override_compatibility_model_only_for_display() {
+        for (protocol, name, model, expected) in [
+            ("airdrop", "Nikon ZR", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon ZR", "", "camera"),
+            ("airdrop", "Nikon ZR", "iPhone16,1", "camera"),
+            ("airdrop", "Nikon ZR Pro", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Nikon Z f", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Studio", "Nikon ZR", "phone"),
+            ("localsend", "Nikon ZR", "Windows", "desktop"),
+        ] {
+            let mut tr = Transfers::default();
+            let mut peer = PeerDevice::new("fixture", name, protocol);
+            peer.model = model.into();
+            tr.peers.push(peer);
+            assert_eq!(tr.devices(&Settings::default())[0]["deviceKind"], expected);
+        }
+        with_airdrop(|core, tr| {
+            air(core, tr, json!({"event":"asked","id":"rx","sender":"Nikon ZR",
+                "model":"MacBookPro18,1","waits":true}));
+            let rows = tr.devices(&Settings::default());
+            assert_eq!(rows[0]["deviceKind"], "camera");
+            assert_eq!(rows[0]["ask"]["model"], "MacBookPro18,1");
+            assert_eq!(rows[0]["protocol"], "airdrop");
+            assert_eq!(rows[0]["forAsk"], true);
         });
     }
 
