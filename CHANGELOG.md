@@ -6,6 +6,56 @@
 
 ---
 
+## v3.8.9 (Preview / 预览版)
+
+### 中文
+
+- 🎉 **新年快乐！** 谢谢大家这一年的反馈、测试和贡献，祝 2027 年一切顺利。
+
+#### 互传、界面与工具
+
+- **小米互传接收大文件**：修复「所有人」模式下手机发文件到电脑，传到约 10 秒就中断的问题。从弹出接收确认到文件写完，电脑都会持续回应手机的心跳。谢谢群友提供的诊断报告。
+- **AirDrop 显示电脑名**：部分发送端（例如相机）发现电脑时不再显示一串十六进制字符，改为显示设备名；收到 Nikon ZR 发来的照片时显示相机图标（#911、#913，感谢 @ZacharyHu0）。
+- **LocalSend 超长文件夹名**：图集名很长时保留文件夹层级，不再把图片平铺到上一级目录；前缀相同的长文件夹也会分开存放（#907、#909，感谢 @Neptune-Gear）。
+- **华为分享发送失败提示**：发送邀请前就断开时，会显示停在哪一步（#885、#905）。
+- **深色模式弹窗**：修复 Apple 账号、反馈和插件弹窗在深色模式下文字看不见的问题（#903，感谢 @CoderNoel）。
+- **插件界面语言**：API 3 界面插件可以跟随 nekodrop 的界面语言，切换语言后无需重启插件（#904，感谢 @CoderNoel）。
+- **MCP 接收事件**：新增只读工具 `test_events`，可以逐条读取每次 AirDrop 接收的过程和结果（#910，感谢 @gavinzhangth）。
+
+#### 网卡与无线
+
+- **Wi-Fi 握手**：路由器重发握手消息时不再误报密码错误而连接失败（#895，感谢 @Sailiono）。
+- **WPA/WPA2 混合网络**：手动连接使用 TKIP 组密钥的混合网络时，不再提示网卡无法使用；自动连接的规则不变（#899、#912，感谢 @l836794420-arch）。
+- **Qualcomm WCN7850（`17CB:1107`，`SUBSYS_E0E617AA`）**：新增可选的实验性「上网和 AirDrop 同时用」模式（#897，感谢 @Sailiono）。
+- **Qualcomm WCN7850 稳定性**：修复处理固件消息时重复归还接收缓冲、导致收包卡住的问题；严格内存对齐只用于需要它的板型，其他板型保持原来的默认值（#896、#898，感谢 @Sailiono）。
+- **MediaTek MT7921**：复位时读到无效寄存器值就停止写入，直到重新打开设备（#901，感谢 @YoungSx）。
+- **并发模式诊断**：修正同信道时误报「让出时间」的计数，并补齐 Wi-Fi 重试、排队和 TAP 延迟数据（#888、#902、#906）。
+
+### English
+
+- 🎉 **Happy New Year!** Thank you for a year of reports, testing and contributions. All the best for 2027.
+
+#### Transfers, UI & Tooling
+
+- **Receiving large files from Xiaomi phones**: Fix transfers from a phone to the PC in "Everyone" mode breaking off after about 10 seconds. The PC now keeps answering the phone's heartbeats from the accept prompt until the files are written. Thanks to the group member who sent the diagnostic report.
+- **PC name in AirDrop**: Some senders, such as cameras, now show the device name instead of a string of hex digits, and photos from a Nikon ZR show a camera icon (#911, #913, thanks @ZacharyHu0).
+- **Long folder names in LocalSend**: Keep the folder structure when an album name is very long instead of placing its pictures in the parent folder, and keep long folders with the same prefix apart (#907, #909, thanks @Neptune-Gear).
+- **Huawei Share send errors**: Show which step was reached when the connection drops before the offer is sent (#885, #905).
+- **Dark-mode dialogs**: Fix invisible text in the Apple Account, feedback and plugin dialogs (#903, thanks @CoderNoel).
+- **Plugin language**: API 3 UI plugins can follow nekodrop's language and update without a restart (#904, thanks @CoderNoel).
+- **MCP receive events**: Add the read-only `test_events` tool, which reads the progress and result of each AirDrop receive (#910, thanks @gavinzhangth).
+
+#### Adapters & Radio
+
+- **Wi-Fi handshake**: Fix connections failing with a wrong-password error when the router retransmits a handshake message (#895, thanks @Sailiono).
+- **Mixed WPA/WPA2 networks**: Manual connections to mixed networks with a TKIP group key are no longer refused; automatic connections keep their existing rules (#899, #912, thanks @l836794420-arch).
+- **Qualcomm WCN7850 (`17CB:1107`, `SUBSYS_E0E617AA`)**: Add an opt-in, experimental mode for using Wi-Fi and AirDrop together (#897, thanks @Sailiono).
+- **Qualcomm WCN7850 stability**: Fix receive buffers being returned twice while handling firmware messages, which could stall reception, and apply strict memory alignment only to the board that needs it (#896, #898, thanks @Sailiono).
+- **MediaTek MT7921**: Stop register writes when a reset reads an invalid value, until the device is reopened (#901, thanks @YoungSx).
+- **Concurrent mode diagnostics**: Fix false airtime-yield counts on a shared channel and add Wi-Fi retry, queue and TAP delay data (#888, #902, #906).
+
+---
+
 ## v3.8.8 (Preview / 预览版)
 
 ### 中文
