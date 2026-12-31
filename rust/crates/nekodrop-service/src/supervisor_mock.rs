@@ -2286,13 +2286,29 @@ fn manual_wpa2_join_keeps_mixed_group_support() {
     );
     h.line(r#"{"event":"scan","state":"done"}"#);
     s.tick(t);
-    let state = s.lock();
+    let mut state = s.lock();
     let net = state.rt.net.as_ref().unwrap();
     assert_eq!(net.security, "wpa2-psk");
     assert!(matches!(
         net.windows_wpa,
         Some(crate::wlan::WindowsWpa::RsnCcmp)
     ));
+
+    // Reuse the very same saved credentials, without the original UI command.
+    let ap = WifiAp::new("Office", "10:00:00:00:00:01", 36, -50, "wpa2-psk");
+    state.rt.scan = vec![ap.clone()];
+    state.rt.scan_at = Some(t);
+    for (request, automatic) in [
+        (json!({"ssid":"Office"}), Some(ap)),
+        (json!({"ssid":"Office","inherited":true}), None),
+        (json!({"ssid":"Office","retry":true}), None),
+    ] {
+        state.rt.net = None;
+        assert_eq!(state.connect(&request, automatic, t), "");
+        let net = state.rt.net.as_ref().unwrap();
+        assert_eq!(net.ssid, "Office");
+        assert!(net.windows_wpa.is_none());
+    }
 }
 
 #[test]
