@@ -12,12 +12,14 @@
 
 - **与其他应用联动**：在「设置 → 常规」开启后，可查看请求连接的应用、核对程序路径，逐个开启、关闭或移除。默认关闭，联动后发送端无需为每次分享重复授权。
 - **从其他应用直接分享**：接入的 Windows 应用可以在自己的界面列出附近设备，发送文件或网页链接，跟踪进度并取消自己的传输。不需要开启 AI 助手或 MCP。只想使用 nekodrop 的设备选择界面，也可以直接打开文件，无需联动。
+- **AirDrop 相机图标**：收到 Ricoh GR III、GR IIIx、GR IV 等相机的传输请求时，nekodrop 会显示相机图标。内置名称表收录 1,535 个相机名称和别名，在本机匹配。开启自动检查更新后，名称表可独立更新，无需升级客户端；离线时仍可使用缓存或内置表（[#932](https://github.com/zheznanohana/nekodrop/pull/932)）。
 - **开发者**：[本地 SDK 接入文档](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/README.zh-CN.md) · [Rust 示例](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/rust/crates/nekodrop-sdk/examples/share.rs) · [C 接口](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/nekodrop_sdk.h)
 
 ### English
 
 - **Connect other apps** in Settings → General. Review each executable path, allow, disable or forget individual apps. Connections are off by default. Once linked, an app can share without repeated sender-side prompts.
 - **Share from another Windows app** using its own device picker, file and link actions, progress and cancellation. No AI assistant or MCP required. Apps can also hand files to the native nekodrop picker without linking.
+- **AirDrop camera icons**: Transfer requests from cameras such as the Ricoh GR III, GR IIIx and GR IV now show a camera icon. nekodrop matches device names locally against 1,535 built-in camera names and aliases. With automatic update checks enabled, the list updates independently of the app. Offline, nekodrop uses the cached or built-in list ([#932](https://github.com/zheznanohana/nekodrop/pull/932)).
 - **Developers**: [Local SDK guide](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/README.md) · [Rust example](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/rust/crates/nekodrop-sdk/examples/share.rs) · [C interface](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/nekodrop_sdk.h)
 
 ---
