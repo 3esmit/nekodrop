@@ -175,6 +175,8 @@ inline CardInfo select(uint16_t device, uint32_t hw_rev, uint32_t rf_id, uint32_
       c.name = "Intel(R) Wi-Fi 6E AX411 160MHz";
     } else if (gf) {
       c.firmware = "iwlwifi-so-a0-gf-a0-68.ucode"; c.pnvm = "iwlwifi-so-a0-gf-a0.pnvm";
+      // TX BA was measured on one AX211. Probe each association on other
+      // So/GF variants too; the family match alone cannot confirm progress.
       c.so_gf = c.integrated;
       c.name = device == 0x2725 ? "Intel(R) Wi-Fi 6E AX210 160MHz" : "Intel(R) Wi-Fi 6E AX211 160MHz";
     } else if (hr) {
