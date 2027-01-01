@@ -1293,16 +1293,18 @@ private:
     const bool group = (f[4] & 1) != 0;
     const bool unicast_data = is_data(fc) && !group;
     if (unicast_data && !ours) _last_awdl_data_us = now_us();
+    const bool bulk = len >= mt::kBulkFrameBytes;
+    const bool small_ctrl_pkt = _dev.is_mt7925() && !bulk;
     Peer *p = nullptr;
     if (unicast_data && !ours && len >= 24) {
-      p = (!_dev.is_mt7925() || len >= 800) ? station(f + 4) : find_peer(f + 4);
+      p = small_ctrl_pkt ? find_peer(f + 4) : station(f + 4);
       if (p) {
         p->last_active_us = now_us();
-        if (len >= 800 || p->rx_bulk > 0) _last_active_peer = p->addr;
+        if (bulk || p->rx_bulk > 0) _last_active_peer = p->addr;
       }
       if (p && p->sta_ok) {
-        if (len >= 800) p->bulk_frames++;
-        if (!_dev.is_mt7925() || len >= 800) {
+        if (bulk) p->bulk_frames++;
+        if (!small_ctrl_pkt) {
           return send_to_station(*p, f, len, false);
         }
         if ((p->rx_bulk >= 2 || p->bulk_frames >= 2) && is_pure_tcp_ack(f, len)) {
@@ -1329,13 +1331,12 @@ private:
         }
       }
     }
-    const bool small_ctrl_pkt = _dev.is_mt7925() && len < 800;
     const uint16_t rate = (unicast_data && !small_ctrl_pkt)
                               ? _ladder.levels[_ladder.level].second
                               : Mt7902::tx_rate_ofdm(6);
     _dev.force_no_ack = channel <= 14 ? 1 : -1;
-    const int token = _discovery.transmit(_dev.chip_id(), ours, f, len, p ? &p->seq : nullptr,
-        p && (p->tx_ba || p->addba_pending), [&](const uint8_t *frame, size_t size) {
+    const int token = _discovery.transmit(_dev.chip_id(), ours, f, len, p,
+        [&](const uint8_t *frame, size_t size) {
           return _dev.transmit(frame, size, rate, 0, mt7925_unicast ? kMt7925TxAttempts : 15u);
         });
     if (token < 0) {
@@ -1890,7 +1891,7 @@ private:
         const auto life = closing_tcp ? std::chrono::milliseconds(180) : kPeerRetryLifetime;
         const unsigned tries = closing_tcp ? 4u : kPeerRetryAttempts;
         _retry_candidates.emplace(
-            tok, RetryFrame{_qos, Clock::now() + life, {}, {}, sched, tries, p.wcid, ++_retry_enqueue_seq, _qos.size() < 800});
+            tok, RetryFrame{_qos, Clock::now() + life, {}, {}, sched, tries, p.wcid, ++_retry_enqueue_seq});
       }
       trace_tx(tok, _qos.data(), _qos.size(), true);
     } else {
@@ -1927,7 +1928,7 @@ private:
     if (p.tx_ba || p.ba_fallback || p.bulk_frames < 8u || p.addba_tries >= 8 || !_window_retry_queue.empty())
       return;
     const auto now = Clock::now();
-    if (p.addba_pending && now - p.addba_at < std::chrono::milliseconds(200)) return;
+    if (p.addba_pending && now - p.addba_at < mt::kMt7925AddbaRetry) return;
     if (_dev.is_mt7925()) {
       const uint8_t cur_ch = _dev.channel();
       const auto it = _peer_windows.find(p.addr);
