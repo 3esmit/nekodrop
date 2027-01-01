@@ -1,4 +1,13 @@
 {
+  "linkApps.title": "Conectar otras aplicaciones",
+  "linkApps.off": "Comparte archivos y enlaces desde otras aplicaciones de este equipo. Elige cuáles conectar.",
+  "linkApps.empty": "Selecciona nekodrop en la otra aplicación y vuelve aquí para activar la conexión.",
+  "linkApps.hint": "Las aplicaciones conectadas pueden ver dispositivos cercanos y enviar archivos y enlaces sin pedir confirmación. Revisa la ruta de cada aplicación.",
+  "linkApps.failed": "No se pudieron iniciar o guardar las conexiones. Reinicia sin permisos de administrador y revisa la carpeta de configuración.",
+  "linkApps.pending": "Pendiente",
+  "linkApps.on": "Conectada",
+  "linkApps.paused": "Desactivada",
+  "linkApps.forget": "Olvidar aplicación",
   "link.groupName": "Nombre del grupo de dispositivos",
   "link.manage": "Dispositivos vinculados",
   "link.rediscover": "Confirma el vínculo cuando reaparezca AirDrop.",
