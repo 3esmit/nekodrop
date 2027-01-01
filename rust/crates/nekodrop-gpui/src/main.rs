@@ -527,14 +527,16 @@ impl Ui {
         {
             let _ = existing.update(cx, |ui, w, cx| {
                 if page==Send && self.links_ui.open(){ui.links_ui=self.links_ui.clone();cx.notify();}
-                if page==Main {
-                    ui.navigate(settings,w,cx);
+                if page == Main {
+                    if ui.panel.closing.is_some() {
+                        return;
+                    }
+                    // Navigation measures the current client rectangle. Restore it first.
+                    placement::show_main(w, cx);
+                    ui.navigate(settings, w, cx);
+                } else {
+                    w.activate_window();
                 }
-                // Do not replay the reveal or move a panel the user already dragged.
-                if page == Main && ui.panel.closing.is_some() {
-                    return;
-                }
-                if page==Main{placement::show_main(w,cx)}else{w.activate_window()}
             });
             return;
         }
@@ -580,19 +582,7 @@ impl Ui {
         );
         child.panel = placement::Panel::new(edge);
         cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                show:page!=Main,
-                titlebar: None,
-                kind: if page == Main {
-                    WindowKind::PopUp
-                } else {
-                    WindowKind::Normal
-                },
-                is_minimizable: false,
-                is_resizable: false,
-                ..Default::default()
-            },
+            placement::panel_options(page, bounds),
             move |win, cx| {
                 placement::place(win, target);
                 if page==Main{ placement::install_main(win,settings.is_some(),child.demo,child.nav.hidden); }
@@ -737,6 +727,16 @@ impl Ui {
                 .child(radar::brand(25., 19.5))
                 .child(strong(txt(42., 20., 180., L::t("send.title"), 13., INK))))
             .when(bottom_header,|d|d.child(at(0.,header_y,width,1.).bg(rgb(EDGE))))
+            .when(!mac && self.page == Main, |v| v.child(press(
+                at(width - placement::MAIN_CONTROLS, header_y, 40., 39.)
+                    .group("caption-minimize")
+                    .child(at(2., 5., 32., 30.).shape(Part::Chip, 7.)
+                        .group_hover("caption-minimize", |s| s.bg(rgb(TINT)))
+                        .child(icon(16., 15., "\u{e921}", 10., SUB))),
+                99809,
+                cx,
+                |_, w, _| w.minimize_window(),
+            ).aria_label(L::t("finder.minimize"))))
             .when(!mac,|v|v.child(press(
                 caption_close(at(width - 40., header_y, 40., 39.), 18., 20., 10.),
                 1,
@@ -751,7 +751,6 @@ impl Ui {
                     root.child(click(dot.child(center(6.,6.,12.,glyph,10.,0x272727)
                         .opacity(0.).hover(|s|s.opacity(1.))),99810+i,cx,move|s,w,cx|{
                         if i==0{s.explicit_close(w,cx)}
-                        else if s.page==Main{s.close_panel(w,cx)}
                         else if i==1{w.minimize_window()}else{w.zoom_window()}
                     }))
                 }

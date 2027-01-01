@@ -395,7 +395,9 @@ async fn drive(
                 } else if toggle && open.is_none() {
                     if let Some(h) = main {
                         let _ = h.update(cx, |s, w, cx| {
-                            if s.panel.shown.elapsed() > Duration::from_millis(600) {
+                            if s.panel.shown.elapsed() > Duration::from_millis(600)
+                                && nekodrop_win_shell::chrome::mostly_visible(placement::handle(w))
+                            {
                                 s.close_panel(w, cx);
                             } else if s.panel.closing.is_none() {
                                 placement::show_main(w,cx);
@@ -452,11 +454,7 @@ async fn drive(
                         });
                     }
                 }
-                let now = crate::finder::is_open(cx) || cx
-                    .windows()
-                    .iter()
-                    .filter_map(|h| h.downcast::<Ui>())
-                    .any(|h| h.read(cx).is_ok_and(|u| discovery_panel(u.page, u.nav.tab)));
+                let now = panels.iter().any(|(_, hwnd)| placement::visible(*hwnd));
                 let active = cx.active_window().is_some_and(|h| h.downcast::<crate::finder::Finder>().is_some())
                     || cx.active_window().and_then(|h| h.downcast::<Ui>())
                     .is_some_and(|h| h.read(cx).is_ok_and(|u| discovery_panel(u.page, u.nav.tab)));
