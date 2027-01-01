@@ -76,6 +76,7 @@ pub struct Snapshot {
     pub tray_groups: Vec<nekodrop_win_shell::contract::ShellPluginMenuGroup>,
     pub plugin_dialog: Option<Value>,
     pub stored: Option<std::time::Instant>,
+    pub transfer_succeeded: bool,
     pub version: u64,
     pub accent: String,
     pub color_mode: String,
@@ -1876,6 +1877,7 @@ async fn run(
                         if let Err(e) = tr.event(&d.core, &v) {
                             s.error = e
                         }
+                        s.transfer_succeeded = tr.transfer_succeeded;
                         if modules.has(Modules::XIAOMI) {
                             crate::xiaomi_share::pairing_ready(&v);
                         }
@@ -2433,6 +2435,7 @@ fn loopback() {
                 wait().await
             }
             assert_eq!(fs::read(folder.join("payload.bin")).unwrap(), bytes);
+            assert!(observer.lock().unwrap().transfer_succeeded);
             println!("GPUI actor: receive + explicit accept + history + 131073 bytes verified");
             let id = observer
                 .lock()
