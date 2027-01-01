@@ -473,7 +473,7 @@ impl Receiving {
                 .unwrap_or_else(|| hex::encode(rand::random::<[u8; 6]>()));
             let svc = mdns::Service::new(
                 SERVICE_TYPE,
-                &service_id,
+                &name,
                 &format!("{service_id}.local"),
                 address,
                 port,
@@ -543,6 +543,8 @@ async fn serve_tls(
         _ = stop_rx.changed() => return,
     };
 
+    let certificates: Arc<[_]> = tls.get_ref().1.peer_certificates().unwrap_or_default()
+        .iter().map(|c| c.clone().into_owned()).collect();
     let mut conn = Conn::new(tls);
     let mut accepted: Option<Arc<Accepted>> = None;
 
@@ -588,10 +590,11 @@ async fn serve_tls(
                         break;
                     }
                 };
+                let chain = certificates.clone();
                 let checked = tokio::task::spawn_blocking(move || {
                     let dict = plist::from_bytes::<PlistValue>(&body).ok()
                         .and_then(|v| v.into_dictionary()).unwrap_or_default();
-                    let result = identity::snapshot(dict.get("SenderRecordData").and_then(|v| v.as_data()));
+                    let result = identity::snapshot(dict.get("SenderRecordData").and_then(|v| v.as_data()), &chain);
                     (dict, result)
                 }).await;
                 let Ok((dict, Some(snapshot))) = checked else {
@@ -610,6 +613,9 @@ async fn serve_tls(
                         let _ = incoming.reverse_hint.send((peer_addr, std::time::Instant::now()));
                     }
                 } else {
+                    log::info!("the sender's Apple ID is {} (certificate: {}, record: {})",
+                        if snapshot.account.is_some() { "verified" } else { "not verified" },
+                        !certificates.is_empty(), dict.contains_key("SenderRecordData"));
                     let keep = handle_ask(&mut conn, &dict, snapshot, &peer_ip, &mut accepted, &settings, &incoming, &mut stop_rx).await;
                     if !keep {
                         break;
@@ -747,7 +753,8 @@ async fn handle_ask<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             kind: "public.plain-text".into(),
         });
     }
-    let contact = snapshot.contact;
+    let contact = snapshot.proven_contact;
+    let account = snapshot.account;
     let tid = match ask.get("TransferID") {
         Some(PlistValue::Dictionary(d)) => d.get("id").and_then(|v| v.as_string()).map(str::to_string),
         Some(PlistValue::String(s)) => Some(s.clone()),
@@ -784,6 +791,7 @@ async fn handle_ask<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         &urls,
         waits,
         contact,
+        account,
         icon,
         Some(peer_ip.to_string()),
     );
@@ -1099,7 +1107,7 @@ async fn handle_upload<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let acknowledged = tokio::time::timeout(Duration::from_secs(10),
         conn.respond(200, &headers, &[])).await.is_ok_and(|r| r.is_ok());
     let ack_ms = (rx_start.elapsed() - finished).as_millis();
-    incoming.stored(&acc, &stored);
+    incoming.stored_upload(&acc, &stored, bytes, received, acknowledged);
     if !acknowledged { return false; }
     log::info!(
         "AirDrop RX bytes={bytes} receive_ms={} finish_ms={} ack_ms={} receive_MiB_s={:.1}",
@@ -1316,6 +1324,60 @@ mod tests {
         let log = String::from_utf8(events.lock().unwrap().clone()).unwrap();
         assert_eq!(log.matches("\"event\":\"asked\"").count(), 1);
         assert!(!inc.busy());
+    }
+
+    #[tokio::test]
+    async fn camera_jpeg_ask_without_size_then_chunked_dvzip() {
+        use tokio::io::AsyncWriteExt;
+        // zr-airdrop sends a Finder-shaped Ask without FileSize, then a
+        // chunked archive. TotalBytes is not the final JPEG byte count.
+        let dir = std::env::temp_dir().join(format!("nd-camera-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = dir.join("DSC_0001.JPG");
+        let jpeg = b"\xff\xd8\xff\xe0camera fixture\xff\xd9";
+        std::fs::write(&src, jpeg).unwrap();
+        let wire = crate::sender::tests::fixture(src.to_string_lossy().into_owned(), 0).await;
+        let (inc, events) = crate::engine::tests::incoming();
+        inc.settings.lock().unwrap().dest = dest.clone();
+        let mut file = plist::Dictionary::new();
+        file.insert("FileName".into(), PlistValue::String("DSC_0001.JPG".into()));
+        file.insert("FileBomPath".into(), PlistValue::String("./DSC_0001.JPG".into()));
+        file.insert("FileType".into(), PlistValue::String("public.jpeg".into()));
+        file.insert("FileIsDirectory".into(), PlistValue::Boolean(false));
+        let mut ask = plist::Dictionary::new();
+        ask.insert("Files".into(), PlistValue::Array(vec![PlistValue::Dictionary(file)]));
+        ask.insert("SenderComputerName".into(), PlistValue::String("Nikon ZR".into()));
+        ask.insert("SenderModelName".into(), PlistValue::String("MacBookPro18,1".into()));
+        let mut tid = plist::Dictionary::new();
+        tid.insert("id".into(), PlistValue::String("test-camera".into()));
+        ask.insert("TransferID".into(), PlistValue::Dictionary(tid));
+        let (mut client, server) = tokio::io::duplex(65536);
+        let mut conn = Conn::new(server);
+        let (_tx, mut stop) = watch::channel(false);
+        let mut slot = None;
+        assert!(handle_ask(&mut conn, &ask, identity::Snapshot::default(), "::1",
+            &mut slot, &inc.settings, &inc, &mut stop).await);
+        assert!(slot.is_some());
+        let head = Head { first: "POST".into(), second: "/Upload".into(), headers: vec![
+            ("Content-Type".into(), "application/x-dvzip".into()),
+            ("Transfer-Encoding".into(), "chunked".into()),
+            ("TransferID".into(), "test-camera".into()),
+            ("TotalBytes".into(), wire.len().to_string()),
+        ] };
+        assert!(wire.len() < 65536);
+        client.write_all(&wire).await.unwrap();
+        assert!(handle_upload(&mut conn, &head, &mut slot, "::1",
+            &inc.settings, &inc, &mut stop).await);
+        assert_eq!(std::fs::read(dest.join("DSC_0001.JPG")).unwrap(), jpeg);
+        let log = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Nikon ZR"));
+        assert_eq!(log.matches("\"event\":\"stored\"").count(), 1);
+        assert!(log.contains("\"ack_sent\":true"));
+        std::fs::remove_file(dest.join("DSC_0001.JPG")).unwrap();
+        std::fs::remove_file(src).unwrap();
+        std::fs::remove_dir(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]

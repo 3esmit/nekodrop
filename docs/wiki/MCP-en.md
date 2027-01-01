@@ -1,6 +1,6 @@
 # AI assistant · MCP
 
-[v3.5.0 Stable](https://github.com/zheznanohana/nekodrop/releases/tag/v3.5.0)
+[v3.8.0 Preview](https://github.com/zheznanohana/nekodrop/releases/tag/v3.8.0)
 
 [简体中文](MCP) · English
 
@@ -13,6 +13,22 @@ New installations include **AI assistant (MCP)** by default. Open the lightning 
 command = 'C:\Program Files\nekodrop\nekodrop-mcp.exe'
 args = ["--stdio"]
 ```
+
+## Keyboard, screen readers and assisted controls
+
+Keyboard navigation works without MCP. Use Tab or Shift+Tab, arrows on the navigation rail, Enter or Space to activate, and Escape to leave a menu or return home. Incoming requests focus Decline first.
+
+Ask your assistant to list nearby phones and protocols, send the clipboard to a specific phone or locate a recent download. Start with `overview`.
+
+- `devices_list` lists peers, groups, progress and offers. Select one device with `send_files`, `send_text`, `send_link` or `send_clipboard`. Archive folders as ZIP files before sending. Respond once with `receive_answer`. Use `transfer_cancel` or `transfer_retry` for outgoing transfers.
+- Use `group_create` to associate protocol endpoints. Select an individual endpoint to send. `stage_files` adds files to Home. Use `wifi_list` and `wifi_saved` to inspect and connect saved networks.
+- With the race plugin installed, use `race_status`, `race_protocol` and `race_action` to prepare a run. `race_result` submits a score by run ID. Profile sharing is a separate choice in the plugin.
+- Use `history_query` for anonymous diagnostics. For names and paths use `history_list`, then `history_item` to locate, copy or remove a record. Removing a record keeps the files.
+- `preferences_get` lists supported settings and defaults. Change one with `preference_set` or `preference_reset`. Read `adapter_options` before tuning; radio changes also require tuning permission.
+- `store_list` and `plugins_list` show the catalog and installed plugins. Read the mounted page revision with `plugin_page` before using `plugin_control`. Refresh it after a page change.
+- `account_login` starts local sign-in. Enter passwords and codes only in the local UI. Check releases with `update_status`.
+
+From 3.8.2, MCP uses the switches without prompting on every call. In read-only mode, `overview` reports the device count. During an active **Allow changes** grant, local AI clients can read device names, clipboard text and history paths, transfer files and change settings. Revoking the grant or letting it expire restores read-only access. A `requested` result is not a receipt: check device progress and history after sending.
 
 ## Access
 
@@ -37,6 +53,22 @@ Tell the assistant which devices you have. Use `test_begin` and `test_results` o
 
 - **peer:** start on both computers. Transfer one sample in each direction, compare stages and byte counts and verify both SHA-256 hashes.
 - **phone:** send a sample to the computer and back. Ask the user to open and verify it on the other device. Keep user confirmation separate from the local trace.
+
+### Automating AirDrop receive tests
+
+Use the read-only `test_events` tool on the existing local MCP connection. Before sending, call it with an empty cursor to mark the current position. Start only when `busy` is false.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_events","arguments":{"cursor":""}}}
+```
+
+Parse `result.content[0].text` as JSON after checking `isError`. Pass the returned `cursor` unchanged on the next call. Drain immediately while `more` is true, otherwise poll about once per second. Each reader has its own cursor. This tool works independently of the 32-entry `test_results` window.
+
+- Schema 1 returns up to 64 events in ascending `seq` order. Each event has `unix_ms`, `request` (a worker-local number) and `event`. Match the same request from `asked` (file and link counts, estimated `total`) through `accepted` and sampled `incoming` (`done`, `total` in bytes).
+- Only the latest `incoming` sample per request is kept. Each update gets a fresh sequence number. Sequence numbers can skip. Check `gap` for missing records.
+- `stored` confirms local storage. For uploads it includes `bytes`, `receive_ms` and `ack_sent` (the local response write succeeded). These can be null for inline data or an older worker. For positive durations, MB/s = bytes / (1000 × receive_ms). Verify the file hash and sender separately, even if the ACK was written. Never resend solely because the ACK failed.
+- `declined`, `expired`, `left`, `cancelled`, `timeout` and `lost` end an unsuccessful request. An empty page or an idle desktop alone does not mean completion.
+- The desktop keeps the latest 512 events in memory after the first call. If a reader falls behind, the worker or desktop restarts, MCP is disabled and re-enabled, or the desktop loses events, the next read reports `gap: true` and a null cursor. Treat that run as inconclusive. Start a fresh observation before the next transfer. The tool omits names, paths, peer identifiers and raw errors.
 
 ## Tuning
 

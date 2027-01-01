@@ -64,6 +64,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -73,6 +75,20 @@ jobs:
           ./dev.ps1 test
           python -X utf8 scripts/card_docs.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check the Inno finish page on component failure
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          git diff --quiet HEAD^1 HEAD -- installer/nekodrop.iss scripts/test-setup-finish.py
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          if ($LASTEXITCODE -ne 1) { exit $LASTEXITCODE }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python scripts/test-setup-finish.py $iscc
 
   version-and-changelog:
     runs-on: ubuntu-latest
@@ -155,6 +171,7 @@ jobs:
             -p nekodrop-airdrop -p nekodrop-cli -p nekodrop-contracts `
             -p nekodrop-flclash-link -p nekodrop-flclash-shim -p nekodrop-huaweishare `
             -p nekodrop-localsend -p nekodrop-mcp -p nekodrop-media `
+            -p nekodrop-api -p nekodrop-sdk `
             -p nekodrop-mta -p nekodrop-mtav1 -p nekodrop-plugin-host `
             -p nekodrop-plugin-sdk -p nekodrop-quickshare -p nekodrop-service `
             -p nekodrop-transfer -p nekodrop-xiaomi
@@ -212,6 +229,29 @@ jobs:
               -p nekodrop-core -p nekodrop-desktop -p nekodrop-engine `
               -p nekodrop-gpui -p nekodrop-win-platform -p nekodrop-win-shell
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test AirDrop upload refusal and retry over loopback
+        if: ${{ inputs.crates == '' }}
+        shell: pwsh
+        run: |
+          $fixtures = @(cargo build --manifest-path rust\Cargo.toml --locked -p nekodrop-airdrop `
+              --example upload_refusal_loopback --message-format=json-render-diagnostics |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.kind -contains 'example' -and
+                           $_.target.name -eq 'upload_refusal_loopback' })
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($fixtures.Count -ne 1) { throw "Expected one AirDrop loopback fixture, found $($fixtures.Count)" }
+          $exe = $fixtures[0].executable
+          if ($exe -isnot [string] -or !$exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw 'Missing AirDrop loopback executable'
+          }
+          $env:NEKODROP_TEST_AIRDROP_LOOPBACK = $exe
+          # Keep the same package set as above to reuse the compiled test binaries.
+          cargo test --manifest-path rust\Cargo.toml --locked `
+              -p nekodrop-core -p nekodrop-desktop -p nekodrop-engine `
+              -p nekodrop-gpui -p nekodrop-win-platform -p nekodrop-win-shell `
+              upload_refusal_loopback -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   rust-release-selftests:

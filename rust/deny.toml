@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # NekoDrop workspace cargo-deny policy.
 # Canonical check: `cargo deny --manifest-path rust/Cargo.toml check licenses`
+# Advisories: .github/workflows/advisories.yml runs `check advisories` on every Cargo.lock.
 
 [graph]
 all-features = false
 no-default-features = false
+
+[advisories]
+version = 2
+# Report unmaintained crates only when this workspace uses them directly.
+unmaintained = "workspace"
+yanked = "warn"
+# Known on 2026-12-29. Remove an entry when its fix lands; new advisories still fail.
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes from p256 0.13; needs a p256 upgrade" },
+]
 
 [licenses]
 version = 2

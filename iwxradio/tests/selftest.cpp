@@ -18,10 +18,12 @@
 #include "../src/iwx_listener.h"
 #include "dma_runs.h"
 #include "../src/cards.h"
+#include "../src/so_gf_ba.h"
 #include "../src/fw.h"
 #include "awdl_policy.h"
 #include "coex_plan.h"
 #include "sta_yield.h"
+#include "ma_yield_test.h"
 #include "../src/iwx_input.h"
 #include "crypto.h"
 #include "rx_reorder.h"
@@ -48,6 +50,17 @@ static int failures = 0;
 
 int main(int argc, char **argv) {
   EXPECT_SIZE(IgtkCmdV2, 52);
+  uint8_t tkip_api[16] = {};
+  if (fw_supports_tkip(tkip_api)) {
+    std::printf("FAIL TKIP accepted without MIC keys and receive validation\n");
+    failures++;
+  }
+  tkip_api[kFwApiTkipMicKeys / 8] |= 1u << (kFwApiTkipMicKeys % 8);
+  tkip_api[kFwApiDeprecateTtak / 8] |= 1u << (kFwApiDeprecateTtak % 8);
+  if (!fw_supports_tkip(tkip_api)) {
+    std::printf("FAIL TKIP rejected with both required firmware capabilities\n");
+    failures++;
+  }
   // Compare the entire firmware command against bytes, not a second C++ struct.
   const uint8_t test_igtk[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
   for (unsigned id : {4u, 5u}) {
@@ -61,6 +74,16 @@ int main(int argc, char **argv) {
       std::printf("FAIL MGMT_MCAST_KEY v2 wire image for slot %u\n", id);
       ++failures;
     }
+    uint8_t wide[32];
+    for (unsigned i = 0; i < 32; ++i) wide[i] = uint8_t(1 + i);
+    const auto gmac = iwx_igtk_cmd_v2(id, wide, 0x060504030201ULL, true);
+    expected[0] = 5;
+    expected[1] = 0x10;
+    std::memcpy(expected + 4, wide, 32);
+    if (std::memcmp(&gmac, expected, sizeof(expected))) {
+      std::printf("FAIL BIP-GMAC-256 wire image for slot %u\n", id);
+      ++failures;
+    }
   }
   static_assert(iwx_primary80_position(140) == IWX_PHY_VHT_CTRL_POS_1_ABOVE);
   static_assert(iwx_primary80_position(136) == IWX_PHY_VHT_CTRL_POS_1_BELOW);
@@ -72,6 +95,12 @@ int main(int argc, char **argv) {
   static_assert(!cards::ty_tx_ba_offload(0x430, 256, true, 3));
   static_assert(!cards::ty_tx_ba_offload(0x420, 256, false, 3));
   static_assert(!cards::ty_tx_ba_offload(0x420, 256, true, 4));
+  static_assert(cards::so_gf_tx_ba_offload(true, 256, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(false, 256, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 128, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 512, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 256, false, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 256, true, 4));
   static_assert(cards::is_ax201_sof_hr2(0x7AF0, 0x00748086, 0x430, 0x0010a100));
   static_assert(!cards::is_ax201_sof_hr2(0x7AF0, 0x00741028, 0x430, 0x0010a100));
   static_assert(!cards::is_ax201_sof_hr2(0x7AF0, 0x00740000, 0x430, 0x0010a100));
@@ -459,6 +488,18 @@ int main(int argc, char **argv) {
     }
   }
   {
+    // Match the radio family independently of the PCI subsystem.
+    if (!cards::select(0x7AF0, 0x370, 0x0010d000).so_gf ||
+        !cards::select(0x7A70, 0x430, 0x0010d000).so_gf ||
+        !cards::select(0x51F0, 0x430, 0x0010d000, 0x00941028).so_gf ||
+        cards::select(0x2725, 0x430, 0x0010d000).so_gf ||
+        cards::select(0x7A70, 0x430, 0x0010a100).so_gf ||
+        cards::select(0x51F0, 0x370, 0x1010d000).so_gf) {
+      std::printf("FAIL AX211 So/GF firmware TX BA family selection\n");
+      failures++;
+    }
+  }
+  {
     /* The Raptor Lake AX211 (issue #2): Linux's so_long_latency_imr parameters. */
     const CardInfo c = cards::select(0x7A70, 0x370, 0x0010d000);
     if (!c.known || !c.integrated || !c.imr || !c.low_latency_xtal || c.xtal_latency != 12000) {
@@ -510,6 +551,10 @@ int main(int argc, char **argv) {
                   fw.has_capa(IWX_UCODE_TLV_CAPA_CDB_SUPPORT),
                   fw.has_capa(IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS),
                   fw.has_api(IWX_UCODE_TLV_API_REGULATORY_NVM_INFO));
+      if (std::strcmp(name, "iwlwifi-cc-a0-68.ucode") == 0 && !fw_supports_tkip(fw.ucode_api)) {
+        std::printf("FAIL AX200 firmware lacks the TKIP capabilities its key path requires\n");
+        failures++;
+      }
       const bool ax210 = std::strncmp(name, "iwlwifi-so-", 11) == 0 || std::strncmp(name, "iwlwifi-ty-", 11) == 0;
       if (std::strcmp(name, "iwlwifi-so-a0-hr-b0-68.ucode") == 0) {
         const auto card = cards::select(0x7AF0, 0x430, 0x0010a100, 0x00748086);
@@ -626,6 +671,67 @@ int main(int argc, char **argv) {
       failures++;                                                                           \
     }                                                                                       \
   } while (0)
+    {
+      using Phase = SoGfBaProbe::State;
+      SoGfBaProbe probe;
+      unsigned calls = 0;
+      auto disable = [&] { ++calls; return true; };
+      auto burst = [&] {
+        for (unsigned i = 0; i < 64; ++i) probe.submitted();
+        probe.tick(100, 2, disable);
+      };
+      for (unsigned i = 0; i < 80; ++i) {
+        probe.submitted();
+        probe.tick(2000000ull * i, 0, disable);
+      }
+      CHECK(probe.state() == Phase::Sampling && !calls, "So/GF: sparse traffic does not time out");
+      probe = {};
+      burst();
+      probe.progress(1, 1, 1);
+      probe.progress(0, 0, 1);
+      probe.progress(0, 1, 0);
+      probe.tick(3000099, 0, disable);
+      CHECK(probe.state() == Phase::Waiting && !calls, "So/GF: wait for valid TID 0 BA progress");
+      probe.tick(3000100, 2, disable);
+      CHECK(probe.state() == Phase::Draining && !calls, "So/GF: drain before host ADDBA");
+      probe.progress(0, 1, 1);
+      probe.tick(5000000, 0, disable);
+      CHECK(probe.state() == Phase::Confirmed && !calls, "So/GF: late BA cancels handoff");
+      probe = {};
+      burst();
+      probe.tick(3000100, 2, disable);
+      probe.tick(3000200, 0, disable);
+      probe.progress(0, 1, 1);
+      probe.tick(9000000, 0, disable);
+      CHECK(probe.state() == Phase::Host && calls == 1, "So/GF: switch once, no return to firmware");
+      probe = {};
+      burst();
+      probe.tick(3000100, 1, disable);
+      probe.tick(4000100, 1, disable);
+      probe.tick(5000100, 0, disable);
+      CHECK(probe.state() == Phase::Singles && calls == 1, "So/GF: stuck ring prevents host negotiation");
+      probe = {};
+      burst();
+      probe.tick(3000100, 0, [] { return false; });
+      CHECK(probe.state() == Phase::Singles, "So/GF: refused disable leaves aggregation off");
+      probe = {};
+      calls = 0;
+      probe.resume(100);
+      burst();
+      probe.resume(4500100);
+      probe.tick(4500100, 0, disable);
+      CHECK(probe.state() == Phase::Waiting && !calls, "So/GF: an AirDrop pause does not use up the grace period");
+      for (uint64_t t = 4550100; t <= 7500100; t += 50000) {
+        probe.resume(t);
+        probe.tick(t, 0, disable);
+      }
+      CHECK(probe.state() == Phase::Host && calls == 1, "So/GF: the grace period still ends on the channel");
+      probe = {};
+      probe.progress(0, 1, 1);
+      burst();
+      probe.tick(5000000, 0, disable);
+      CHECK(probe.state() == Phase::Confirmed && calls == 1, "So/GF: fresh association can confirm early");
+    }
     {
       const int cam = mld_cmd::virtual_mac_power(3, [](const auto &pm) {
         return sizeof(pm) == 20 && pm.id_and_color == 0 && pm.flags == 0 &&
@@ -1125,6 +1231,22 @@ int main(int argc, char **argv) {
       CHECK(!y.paused, "station stays on the air for AWDL discovery's trickle (3 frames/s)");
       for (int i = 0; i < 10 && !y.paused; i++, t += 100000) a = y.tick(t, n += 5, true);
       CHECK(y.paused && a == Action::Pause && y.why == sta_yield::Why::Busy, "an AWDL transfer pauses the station");
+      {
+        CHECK(ma_yield::enabled(true, true, false) && !ma_yield::enabled(true, false, false),
+              "Ma guard follows automatic STA yield");
+        CHECK(ma_yield::host_only(1, 0, false, 0, 1) && !ma_yield::host_only(1, 0, false, 0, 0) &&
+                  !ma_yield::host_only(29, 30, true, 49, 0) && !ma_yield::host_only(31, 0, true, 49, 0) &&
+                  ma_yield::host_only(30, 30, true, 0, 1) && ma_yield::bounded_turn(1, 0, false, 0, 0),
+              "Ma respects PM=1 ordering, the deadline, and both STA rings");
+        CHECK(MaYieldTest{}.run(1000, 0, true, false), "busy Ma grants an AWDL turn and preserves queued STA frames");
+        CHECK(MaYieldTest{}.run(110, 0, true, false), "Ma sends final PM=1 and pauses once STA drains mid-turn");
+        CHECK(MaYieldTest{}.run(0, 29, true, false), "Ma waits for late PM=0 aggregates before sending final PM=1");
+        CHECK(MaYieldTest{}.run(0, 0, true, false), "idle Ma keeps the 30 ms firmware pause deadline");
+        CHECK(MaYieldTest{}.run(0, 0, true, false, 3), "Ma retries rejected PM=1 enqueue before firmware pause");
+        CHECK(MaYieldTest{}.run(0, 0, true, false, 1000), "persistently rejected PM=1 safely ends without pausing");
+        CHECK(MaYieldTest{}.run(1000, 0, true, true), "forced hold bypasses Ma drain policy");
+        CHECK(MaYieldTest{}.run(1000, 0, false, false), "other cards keep their firmware pause deadline");
+      }
       sta_yield::Controller z = y;
       CHECK(z.tick(t, n + 50, false) == Action::Resume, "station down or on AWDL's channel ends the pause");
       for (int i = 0; i < 5; i++, t += 100000) a = y.tick(t, n += 5, true);
@@ -1140,6 +1262,20 @@ int main(int argc, char **argv) {
       const uint64_t back = t;
       for (; t - back < sta_yield::kVisitUS - 100000; t += 100000) early |= y.tick(t, n += 5, true) == Action::Pause;
       CHECK(!early, "the visit lasts its full time");
+    }
+    {
+      sta_yield::BusyNotice notice;
+      CHECK(!notice.begin(false, true, false, 200000, 200000), "same channel cannot report shortened AWDL bursts");
+      CHECK(!notice.begin(true, true, false, 200000, 200000), "idle AWDL or refused pause is not a burst");
+      CHECK(!notice.begin(true, true, true, 15000000, 200000), "BA hold is not a burst even under 120 s hold");
+      CHECK(!notice.begin(true, true, true, 250000, 200000), "bounded Ma turn is not an AP burst");
+      CHECK(notice.begin(true, true, true, 200000, 200000), "first applied short burst is reported");
+      CHECK(!notice.begin(true, true, false, 200000, 200000) && !notice.begin(true, true, true, 200000, 200000),
+            "AP visits do not duplicate a busy period");
+      CHECK(!notice.begin(false, true, false, 200000, 200000) && notice.begin(true, true, true, 200000, 200000),
+            "reassociation starts a new busy period");
+      CHECK(!notice.begin(true, false, true, 4500000, 200000) && notice.begin(true, true, true, 200000, 200000),
+            "quiet traffic rearms the notice");
     }
     {
       /* Whether the access point is in use, from the station's own byte counts

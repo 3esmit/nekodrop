@@ -1375,6 +1375,9 @@ bool IwxDevice::open(const Options &options, std::string &error) {
     stop();
     return false;
   }
+  _log(std::string("station: TKIP firmware support ") + (sta_tkip() ? "yes" : "no") +
+       " (MIC keys " + (_fw.has_api(kFwApiTkipMicKeys) ? "yes" : "no") +
+       ", receive validation " + (_fw.has_api(kFwApiDeprecateTtak) ? "yes" : "no") + ")");
   return true;
 }
 
@@ -1427,6 +1430,7 @@ bool IwxDevice::stop() {
   _listener_epoch = 0;
   _sta_link_added = _sta_link_active = _sta_paused = false;
   _sta_phy_added = _sta_mac_added = _sta_binding_added = _sta_sta_added = _sta_queue_enabled = false;
+  _sta_ba_probe = {};
   _sta_agg_queue_enabled = _sta_agg_active = _sta_shared_binding = _sta_assoc = _sta_tlc = false;
   _sta_session_prot = _sta_mfp = false;
   _same_chan_probe = false;
@@ -3035,6 +3039,8 @@ void IwxDevice::handle_ba_notif(const uint8_t *payload, size_t len) {
       const unsigned idx = le16toh(t.tfd_index) & (_sta_aggq.count - 1);
       const unsigned freed = (idx + _sta_aggq.count - _sta_aggq.tail) % _sta_aggq.count;
       if (freed <= _sta_aggq.queued) {
+        if (_card.so_gf && r->sta_id == IWX_STATION_ID)
+          _sta_ba_probe.progress(t.tid, freed, done);
         _sta_aggq.tail = idx;
         _sta_aggq.queued -= freed;
       }

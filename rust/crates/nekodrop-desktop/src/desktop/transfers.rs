@@ -7,6 +7,7 @@ use nekodrop_core::{
     device_roster::{DeviceRoster, PeerDevice, TransferRequest},
     history::{TransferHistory, TransferRecord},
     settings::Settings,
+    trusted_senders,
     xiaomi_pairing::XiaomiSharePairing,
 };
 use std::{
@@ -23,7 +24,9 @@ fn auto_accept_offer(protocol: &str, msg: &Value, mode: &str, remembered: bool) 
     // only when the user also selected AutoAcceptMode == "everyone".
     let public_xiaomi = protocol == "xiaomi-lyra" && msg["public"] == true;
     let waits = msg["waits"] != false;
-    if protocol == "localsend" || public_xiaomi {
+    // Huawei offers have no authenticated contact identity. Only the
+    // explicit Everyone policy permits unattended acceptance.
+    if matches!(family(protocol), "localsend" | "huawei") || public_xiaomi {
         mode == "everyone"
     } else {
         (protocol == "airdrop" || trusted)
@@ -38,13 +41,33 @@ fn auto_accept_offer(protocol: &str, msg: &Value, mode: &str, remembered: bool) 
 #[derive(Default)]
 struct Meter {
     previous: Option<(Instant, u64)>,
+    last_progress: Option<Instant>,
     rate: Option<f64>,
     done: u64,
 }
 impl Meter {
+    // Progress notifications can keep arriving with the same byte count.
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.last_progress.is_some_and(|at| now.saturating_duration_since(at).as_secs() >= 2) {
+            self.last_progress = None;
+            self.previous = None;
+            return self.rate.take().is_some();
+        }
+        false
+    }
+
     fn update(&mut self, bytes: u64, now: Instant) {
         if bytes < self.done {
             *self = Self::default();
+        }
+        self.expire(now);
+        // Zero can seed a new transfer. After a stall only forward progress
+        // may seed the next sample, even if a timer already expired the rate.
+        if self.previous.is_none() && bytes == self.done && bytes != 0 {
+            return;
+        }
+        if bytes > self.done {
+            self.last_progress = Some(now);
         }
         self.done = bytes;
         let (last, base) = *self.previous.get_or_insert((now, bytes));
@@ -103,15 +126,18 @@ fn outgoing_records(
     } else {
         L::f("send.summary", &[&first, &files.len(), &(files.len() - 1)])
     };
+    let mut has_directory = false;
     let bytes = files
         .iter()
         .filter_map(|path| std::fs::metadata(path).ok())
+        .inspect(|m| has_directory |= m.is_dir())
         .filter(|m| m.is_file())
         .fold(0u64, |sum, m| sum.saturating_add(m.len()));
     vec![TransferRecord {
         name,
         paths: files,
-        bytes: if bytes == 0 { transferred } else { bytes },
+        // Directory contents are included in worker progress, not file metadata.
+        bytes: if has_directory || bytes == 0 { bytes.max(transferred) } else { bytes },
         ..make()
     }]
 }
@@ -124,8 +150,19 @@ struct RelayOrigin {
     cleanup: Option<relay_cleanup::Batch>,
 }
 
+// A transfer can outlive its discovery row. Keep its radio state on the job
+// so losing the peer cannot hide a transfer or leave an old /Ask protected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AirSend {
+    Connecting,
+    Offer,
+    Transferring,
+}
+
 struct Outgoing {
     device: String,
+    peer_name: String,
+    air: Option<AirSend>,
     relay_from: Option<RelayOrigin>,
     items: Vec<String>,
     progress: f64,
@@ -142,9 +179,12 @@ struct Incoming {
     token: String,
     icon: Option<PathBuf>,
     deferred: Option<ToastPayload>,
+    /// The "Always accept" entry for this sender, if its Apple ID was verified.
+    always: Option<String>,
 }
 #[derive(Default)]
 pub(super) struct Transfers {
+    pub(super) cameras: nekodrop_core::cameras::Catalog,
     peers: Vec<PeerDevice>,
     // (discovery generation, durable selector, presence). No receive-policy lookup.
     links: HashMap<String, (String, String, String)>,
@@ -153,6 +193,7 @@ pub(super) struct Transfers {
     plugin_labels: HashMap<String, String>,
     stale: HashMap<String, Instant>,
     outgoing: HashMap<String, Outgoing>,
+    pub(super) completed_send: Option<(String, String, u64, f64)>,
     outcomes: HashMap<String, String>,
     reset_at: HashMap<String, Instant>,
     incoming: HashMap<String, Incoming>,
@@ -163,6 +204,9 @@ pub(super) struct Transfers {
     looking: Option<Instant>,
     pairing: XiaomiSharePairing,
     pub pulse: u64,
+    // A session latch set only on a live, completed transfer. Never infer
+    // success by diffing on-disk history: older records may have no stable ID.
+    pub transfer_succeeded: bool,
     pub batch: u64,
     last_batch: Option<Instant>,
     defaults: Option<nekodrop_core::default_target::DefaultAutoDispatch>,
@@ -283,8 +327,7 @@ impl Transfers {
     // Match WPF SyncMtaRadioYield. Pending prompts do not own the radio.
     // Derive from all live jobs so one completion cannot unpause another send.
     pub fn radio_activity(&self) -> (bool, bool) {
-        let air = self.peers.iter().any(|p| p.protocol == "airdrop" && p.busy
-            && matches!(p.state.as_str(), "sending" | "finishing"))
+        let air = self.outgoing.values().any(|job| job.air == Some(AirSend::Transferring))
             || self.incoming.values().any(|r| r.protocol == "airdrop" && r.receiving);
         let mta = self.peers.iter().any(|p| worker(&p.protocol) == "mta" && p.busy)
             || self.incoming.values().any(|r| worker(&r.protocol) == "mta");
@@ -481,7 +524,14 @@ impl Transfers {
     }
     pub fn has_air_work(&self) -> bool {
         self.incoming.values().any(|r| r.protocol == "airdrop")
-            || self.peers.iter().any(|p| p.protocol == "airdrop" && p.busy)
+            || self.outgoing.values().any(|job| job.air.is_some())
+    }
+
+    // An outgoing job is already "asking" while queued or connecting.
+    // Only a live /Ask needs the same channel while waiting for a decision.
+    pub fn has_air_offer(&self) -> bool {
+        self.incoming.values().any(|r| r.protocol == "airdrop" && !r.receiving)
+            || self.outgoing.values().any(|job| job.air == Some(AirSend::Offer))
     }
 
     pub fn wake_empty_radar(&self, core: &CoreRuntime) {
@@ -533,8 +583,13 @@ impl Transfers {
         });
         self.prune_results();
         let mut changed = self.peers.len() != before;
-        changed |= self.reset_completed(Instant::now());
+        let now = Instant::now();
+        changed |= self.reset_completed(now);
+        for recv in self.incoming.values_mut() {
+            changed |= recv.meter.expire(now);
+        }
         for send in self.outgoing.values_mut() {
+            changed |= send.meter.expire(now);
             if send.armed.is_some_and(|t| t.elapsed().as_secs() >= 3) {
                 send.armed = None;
                 changed = true;
@@ -567,7 +622,12 @@ impl Transfers {
                     "receiving":info.receiving,"receiveProgressKnown":info.total>0,"totalBytes":info.total}))
             });
             let model=p.model.to_lowercase();
-            let kind=if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
+            // AirDrop cameras can report a MacBook compatibility model. Use the
+            // complete sender name for the icon, never for identity or trust.
+            let sender = p.ask.as_ref().map(|a| a.sender.as_str())
+                .filter(|name| !name.is_empty()).unwrap_or(&p.name);
+            let camera = p.protocol == "airdrop" && self.cameras.contains(sender);
+            let kind=if camera {"camera"} else if model.contains("pad")||model.contains("tablet"){"tablet"}else if model.contains("book")||model.contains("laptop"){"laptop"}
                 else if model.contains("desktop")||model.contains("windows")||model.contains("imac"){"desktop"}else{"phone"};
             let mut status=match p.state.as_str(){
                 "sending"|"finishing"=>send.map_or_else(||percent("send.sending",pct),|v|v.meter.label(percent("send.sending",pct),s.show_transfer_speed&&p.state=="sending")),
@@ -649,16 +709,26 @@ impl Transfers {
     }
 
     pub fn air_stopped(&mut self) {
+        self.air_targets.clear();
+        self.clear_worker("airdrop");
+    }
+
+    // The supervisor stops forwarding frames before sending quit, so the UI
+    // cannot rely on the old worker's final peer_gone or lost events.
+    pub fn clear_worker(&mut self, protocol: &str) {
         let ended: Vec<_> = self.incoming.iter()
-            .filter(|(_, r)| r.protocol == "airdrop")
+            .filter(|(_, r)| r.protocol == protocol)
             .map(|(id, _)| id.clone()).collect();
         for id in ended { self.clear_request(&id); }
-        self.air_targets.clear();
         // The supervisor reports failed outgoing jobs before "stopped".
         // Also discard orphaned jobs if we missed the terminal frame.
-        self.outgoing.retain(|_, job| !self.peers.iter().any(|p|
-            p.id == job.device && p.protocol == "airdrop"));
-        self.peers.retain(|p| p.protocol != "airdrop");
+        self.outgoing.retain(|_, job| {
+            if protocol == "airdrop" {
+                return job.air.is_none();
+            }
+            job.air.is_some() || !self.peers.iter().any(|p| p.id == job.device && p.protocol == protocol)
+        });
+        self.peers.retain(|p| p.protocol != protocol);
         self.prune_results();
     }
 
@@ -693,7 +763,7 @@ impl Transfers {
             self.incoming.insert(id.into(), Incoming {
                 protocol: "airdrop".into(), what: L::t("what.some"), total: 0,
                 progress: 0., meter: Meter::default(), receiving: true,
-                icon: None, deferred: None, token: Uuid::new_v4().to_string(),
+                icon: None, deferred: None, token: Uuid::new_v4().to_string(), always: None,
             });
             self.receive_row("airdrop", msg, "AirDrop", "");
         } else if let Some(req) = self.peers.iter().filter(|p| p.protocol == "airdrop")
@@ -832,19 +902,30 @@ impl Transfers {
                     what.push_str(&L::f("qs.pin", &[&pin]));
                 }
                 let s = core.settings().map_err(err)?;
-                let key = format!("{sender}|{model}");
-                // Only AirDrop offers are eligible for remembered sender rules.
+                // Only AirDrop senders with a verified Apple ID are eligible for
+                // remembered sender rules: anyone can copy a name and model.
+                let account = msg["account"].as_str().filter(|_| protocol == "airdrop");
+                let always = trusted_senders::entry(sender, model, account);
                 // Failure to persist the menu must not interrupt the current offer.
-                if protocol == "airdrop" && s.recent_senders.first() != Some(&key) {
+                if let Some(key) = always.as_ref().filter(|k| s.recent_senders.first() != Some(*k)) {
                     let mut recent = s.recent_senders.clone();
-                    recent.retain(|v| v != &key);
+                    recent.retain(|v| !trusted_senders::covers(v, key));
                     recent.insert(0, key.clone());
                     recent.truncate(8);
                     if let Err(e) = core.update_settings(&json!({"RecentSenders":recent})) {
                         eprintln!("saving recent senders: {e}");
                     }
                 }
-                let remembered = protocol == "airdrop" && s.always_accept.contains(&key);
+                let remembered = match trusted_senders::find(&s.always_accept, sender, model, account) {
+                    trusted_senders::Match::No => false,
+                    trusted_senders::Match::Yes => true,
+                    // An entry from an older version gets its Apple ID now. Unless that
+                    // is saved, the name alone would keep matching: ask instead.
+                    trusted_senders::Match::Complete(list) => core
+                        .update_settings(&json!({"AlwaysAccept":list}))
+                        .map_err(|e| eprintln!("saving a trusted sender: {e}"))
+                        .is_ok(),
+                };
                 let waits = msg["waits"] != false;
                 let auto = auto_accept_offer(protocol, msg, &s.auto_accept_mode, remembered);
                 if waits && auto {
@@ -863,7 +944,7 @@ impl Transfers {
                         what: what.clone(),
                         protocol: protocol.into(),
                         hero_image_path: icon.clone(),
-                        allow_always: protocol == "airdrop",
+                        allow_always: always.is_some(),
                         title_text: if protocol == "airdrop" {
                             L::f("ask.title", &[&sender])
                         } else {
@@ -891,6 +972,7 @@ impl Transfers {
                         icon,
                         deferred,
                         token,
+                        always,
                     },
                 );
                 self.receive_row(protocol, msg, sender, model);
@@ -1092,6 +1174,7 @@ impl Transfers {
                         self.clear_request(id);
                         return Err(error);
                     }
+                    self.transfer_succeeded = true;
                     self.pulse += 1;
                     let mut relayed = false;
                     if let Some(target) = relay {
@@ -1129,14 +1212,34 @@ impl Transfers {
                 let Some(send) = self.outgoing.get_mut(id) else {
                     return Ok(false);
                 };
-                let Some(p) = self
+                if send.air.is_some() != (protocol == "airdrop") {
+                    return Ok(false);
+                }
+                let state = field(msg, "state");
+                let terminal = matches!(state, "done" | "sent" | "declined" | "failed" | "cancelled");
+                if let Some(phase) = &mut send.air {
+                    *phase = match state {
+                        "asking" if msg["phase"] == "ask" => AirSend::Offer,
+                        "sending" | "finishing" => AirSend::Transferring,
+                        _ => AirSend::Connecting,
+                    };
+                }
+                let peer = self
                     .peers
                     .iter_mut()
-                    .find(|p| p.id == send.device && worker(&p.protocol) == protocol)
-                else {
-                    return Ok(false);
+                    .find(|p| p.id == send.device && worker(&p.protocol) == protocol);
+                let listed = peer.is_some();
+                let mut detached;
+                let p = match peer {
+                    Some(p) => p,
+                    None if terminal && send.air.is_some() => {
+                        // Finish history without recreating a discovery target.
+                        // With no live row, keep any local relay copy.
+                        detached = PeerDevice::new(&send.device, &send.peer_name, protocol);
+                        &mut detached
+                    }
+                    None => return Ok(false),
                 };
-                let state = field(msg, "state");
                 if let Some(done) = msg["done"].as_u64().or_else(|| msg["sent"].as_u64()) {
                     if state == "sending" {
                         send.meter.update(done, Instant::now());
@@ -1148,10 +1251,7 @@ impl Transfers {
                     }
                 }
                 p.state = if state == "done" { "sent" } else { state }.into();
-                if matches!(
-                    p.state.as_str(),
-                    "sent" | "declined" | "failed" | "cancelled"
-                ) {
+                if terminal {
                     p.busy = false;
                     let mut send = self.outgoing.remove(id).expect("active transfer");
                     let count = send.items.len();
@@ -1175,9 +1275,9 @@ impl Transfers {
                         }
                     }
                     let mut batch = Vec::new();
+                    let mut outcome = None;
                     if !missed.is_empty() {
-                        self.outcomes
-                            .insert(p.id.clone(), L::f("send.partial", &[&ok.len(), &count]));
+                        outcome = Some(L::f("send.partial", &[&ok.len(), &count]));
                         p.state = "partial".into();
                         batch.extend(outgoing_records(&p.name, ok, "done", "", send.meter.done));
                         batch.extend(outgoing_records(
@@ -1190,10 +1290,7 @@ impl Transfers {
                     } else {
                         let reason = field(msg, "reason");
                         if p.state == "failed" {
-                            let key =
-                                nekodrop_core::media_and_folders::SendRules::failure_status_key(
-                                    reason,
-                                );
+                            let key = nekodrop_core::media_and_folders::SendRules::failure_status_key(reason);
                             let text = if key == "send.genericFailure" {
                                 if reason.is_empty() {
                                     L::t("send.failedTitle")
@@ -1203,7 +1300,7 @@ impl Transfers {
                             } else {
                                 L::t("send.failed") + &L::t(key)
                             };
-                            self.outcomes.insert(p.id.clone(), text);
+                            outcome = Some(text);
                         }
                         let status = if p.state == "sent" { "done" } else { &p.state };
                         batch.extend(outgoing_records(
@@ -1214,13 +1311,17 @@ impl Transfers {
                             send.meter.done,
                         ));
                     }
-                    let cleaned = !self.stale.contains_key(&p.id)
+                    self.completed_send = Some((id.to_owned(), p.state.clone(), send.meter.done, send.progress));
+                    if let Some(text) = outcome.as_ref().filter(|_| listed) {
+                        self.outcomes.insert(p.id.clone(), text.clone());
+                    }
+                    let cleaned = listed && !self.stale.contains_key(&p.id)
                         && send.relay_from.as_mut().and_then(|o| o.cleanup.take()).is_some_and(|files| {
                         core.settings().is_ok_and(|s| !s.mta_relay_keep_local
                             && files.finish(&s.effective_save_folder(), &p.state, protocol, msg))
                     });
                     // Match 3.2.0: completion is feedback, not a permanent device state.
-                    if matches!(p.state.as_str(), "sent" | "cancelled") {
+                    if listed && matches!(p.state.as_str(), "sent" | "cancelled") {
                         let ms = if p.state == "sent" { 3500 } else { 2200 };
                         self.reset_at.insert(p.id.clone(), Instant::now() + std::time::Duration::from_millis(ms));
                     }
@@ -1229,7 +1330,7 @@ impl Transfers {
                             if row.is_link() && count > 1 { L::f("send.summary", &[&row.name, &count, &(count - 1)]) }
                             else { row.name.clone() }
                         }).unwrap_or_default();
-                        let detail = || self.outcomes.get(&p.id).cloned().unwrap_or_default();
+                        let detail = || outcome.clone().unwrap_or_default();
                         match (send.relay_from, p.state.as_str()) {
                             (Some(RelayOrigin { from, .. }), state) => {
                                 let folder = core.settings().ok().map(|s| s.effective_save_folder());
@@ -1248,6 +1349,8 @@ impl Transfers {
                     }
                     batch.extend(core.history());
                     core.save_history(&batch).map_err(err)?;
+                    self.transfer_succeeded |= count > 0 && p.state == "sent"
+                        && msg["allFilesSent"] != false && msg["confirmed"] != false;
                 }
             }
             _ => {}
@@ -1279,6 +1382,11 @@ impl Transfers {
         }
         let mut errors = vec![];
         for key in devices {
+            // A rediscovered row may no longer carry the original busy flag.
+            if let Some(job) = self.outgoing.values().find(|job| job.air.is_some() && job.device == key) {
+                errors.push(format!("{}: {}", job.peer_name, L::t("link.busy")));
+                continue;
+            }
             if self.service_concurrent
                 && self
                     .peers
@@ -1293,7 +1401,23 @@ impl Transfers {
                 .iter_mut()
                 .find(|p| p.id == key && !p.busy && !p.for_ask && !p.unsupported && !self.stale.contains_key(&key))
             else {
-                errors.push(key);
+                // The radar snapshot may outlive a sendable peer. Do not
+                // expose the routing key or retry against a replacement.
+                let peer = self.peers.iter().filter(|p| p.id == key)
+                    .max_by_key(|p| (!p.for_ask, p.busy));
+                let reason = match peer {
+                    Some(p) if p.busy && !p.for_ask => "link.busy",
+                    _ if self.stale.contains_key(&key) => "link.changed",
+                    Some(_) => "link.blocked",
+                    None => "link.changed",
+                };
+                let message = L::t(reason);
+                let name = peer.map(|p| p.name.trim()).unwrap_or_default();
+                errors.push(if name.is_empty() || name.contains(&key) {
+                    message
+                } else {
+                    format!("{name}: {message}")
+                });
                 continue;
             };
             let id = Uuid::new_v4().to_string();
@@ -1312,6 +1436,8 @@ impl Transfers {
                         id,
                         Outgoing {
                             device: key,
+                            peer_name: p.name.clone(),
+                            air: (p.protocol == "airdrop").then_some(AirSend::Connecting),
                             relay_from: relay_from.take(),
                             items: files.clone(),
                             progress: 0.,
@@ -1331,6 +1457,21 @@ impl Transfers {
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
+        Ok(())
+    }
+    pub(super) fn job_progress(&self, id:&str)->Option<(f64,u64)> {
+        self.outgoing.get(id).map(|job|(job.progress,job.meter.done))
+    }
+    /// Keep an explicit accessibility confirmation bound to exactly one transfer.
+    pub(super) fn outgoing_id(&self, device:&str)->Option<&str> {
+        self.outgoing.iter().find(|(_,s)|s.device==device).map(|(id,_)|id.as_str())
+    }
+    pub(super) fn cancel_confirmed(&mut self,d:&Desktop,device:&str,id:&str)->Result<(),String> {
+        let send=self.outgoing.get_mut(id).filter(|s|s.device==device).ok_or("transfer expired")?;
+        let p=self.peers.iter().find(|p|p.id==device).ok_or("unknown device")?;
+        if let Some(origin)=&mut send.relay_from { origin.cleanup=None; }
+        d.core.protocol("transfer.cancel",&json!({"protocol":worker(&p.protocol),"id":id}))?;
+        send.armed=None;
         Ok(())
     }
     pub fn command(&mut self, d: &Desktop, cmd: &str, a: &Value) -> Reply {
@@ -1361,19 +1502,8 @@ impl Transfers {
                 if let Some((id, send)) = self.outgoing.iter_mut().find(|(_, s)| s.device == device)
                 {
                     if send.armed.is_some_and(|at| at.elapsed().as_secs() < 3) {
-                        let p = self
-                            .peers
-                            .iter()
-                            .find(|p| p.id == device)
-                            .ok_or("unknown device")?;
-                        if let Some(origin) = &mut send.relay_from {
-                            origin.cleanup = None;
-                        }
-                        core.protocol(
-                            "transfer.cancel",
-                            &json!({"protocol":worker(&p.protocol),"id":id}),
-                        )?;
-                        send.armed = None;
+                        let id = id.clone();
+                        self.cancel_confirmed(d, device, &id)?;
                     } else {
                         send.armed = Some(Instant::now());
                     }
@@ -1396,20 +1526,12 @@ impl Transfers {
                     dismiss_ask(&request.token);
                     request.deferred = None;
                     request.receiving = true;
-                    if request.protocol == "airdrop" && a["alwaysAccept"] == true {
-                        if let Some(ask) = self
-                            .peers
-                            .iter()
-                            .filter_map(|p| p.ask.as_ref())
-                            .find(|r| r.id == id)
-                        {
-                            let mut names = core.settings().map_err(err)?.always_accept;
-                            let key = format!("{}|{}", ask.sender, ask.model);
-                            if !names.contains(&key) {
-                                names.push(key);
-                                core.update_settings(&json!({"AlwaysAccept":names}))
-                                    .map_err(err)?;
-                            }
+                    if let Some(key) = request.always.clone().filter(|_| a["alwaysAccept"] == true) {
+                        let mut names = core.settings().map_err(err)?.always_accept;
+                        if !names.contains(&key) {
+                            names.push(key);
+                            core.update_settings(&json!({"AlwaysAccept":names}))
+                                .map_err(err)?;
                         }
                     }
                 } else {
@@ -1479,8 +1601,26 @@ impl Transfers {
 }
 
 #[cfg(test)]
+#[path = "upload_refusal.rs"]
+mod upload_refusal;
+
+#[cfg(test)]
 mod transfer_parity {
     use super::*;
+
+    #[test]
+    fn huawei_auto_accept_requires_everyone() {
+        let offer = json!({"waits": true, "contact": false});
+        for protocol in ["huaweishare", "huawei"] {
+            assert!(auto_accept_offer(protocol, &offer, "everyone", false));
+            for mode in ["off", "contacts", ""] {
+                assert!(!auto_accept_offer(protocol, &offer, mode, false));
+                let flags = json!({"waits": true, "contact": true, "trusted": true});
+                assert!(!auto_accept_offer(protocol, &flags, mode, true));
+            }
+        }
+        assert!(!auto_accept_offer("unknown", &offer, "everyone", false));
+    }
 
     #[test]
     fn public_xiaomi_only_auto_accepts_in_everyone_mode() {
@@ -1546,6 +1686,298 @@ mod transfer_parity {
 
     fn air(core: &CoreRuntime, tr: &mut Transfers, data: Value) {
         tr.event(core, &json!({"protocol":"airdrop","data":data})).unwrap();
+    }
+
+    fn queue_air(tr: &mut Transfers, id: &str) {
+        let mut peer = PeerDevice::new(id, id, "airdrop");
+        peer.busy = true;
+        peer.state = "asking".into();
+        tr.peers.push(peer);
+        tr.outgoing.insert(id.into(), Outgoing {
+            device: id.into(), peer_name: "Phone".into(), air: Some(AirSend::Connecting), items: vec!["a.txt".into()],
+            relay_from: None, progress: 0., armed: None, meter: Meter::default(),
+        });
+    }
+
+    #[test]
+    fn only_live_air_offers_hold_the_channel_across_retries_and_parallel_requests() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            let phase = |tr: &mut Transfers, phase: &str| {
+                air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":phase}));
+            };
+            assert!(tr.has_air_work() && !tr.has_air_offer());
+            phase(tr, "connect");
+            assert!(!tr.has_air_offer());
+            phase(tr, "ask");
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            phase(tr, "connect");
+            assert!(!tr.has_air_offer());
+            phase(tr, "ask");
+            air(core, tr, json!({"event":"asked","id":"rx","sender":"iPad","peer":"fe80::2","waits":true}));
+            phase(tr, "connect");
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            air(core, tr, json!({"event":"answered","id":"rx","how":"declined"}));
+            assert!(!tr.has_air_offer() && tr.has_air_work());
+            phase(tr, "ask");
+            air(core, tr, json!({"event":"send","id":"tx","state":"sending","done":0}));
+            assert!(!tr.has_air_offer() && tr.radio_activity().0);
+        });
+    }
+
+    #[test]
+    fn unavailable_send_targets_do_not_leak_routing_keys_or_start_transfers() {
+        with_airdrop(|core, tr| {
+            let key = "airdrop:sample-peer";
+            let rejected = |tr: &mut Transfers, reason: &str, prefix: &str| {
+                let error = tr.send(core, vec!["a.txt".into()], vec![key.into()]).unwrap_err();
+                assert_eq!(error, format!("{prefix}{}", L::t(reason)));
+                assert!(!error.contains(key));
+                assert!(tr.outgoing.is_empty());
+                assert!(core.history().is_empty());
+            };
+            rejected(tr, "link.changed", "");
+            tr.peers.push(PeerDevice::new(key, "Phone", "airdrop"));
+            tr.stale.insert(key.into(), Instant::now());
+            rejected(tr, "link.changed", "Phone: ");
+            tr.peers[0].busy = true;
+            rejected(tr, "link.busy", "Phone: ");
+            tr.stale.clear();
+            tr.peers[0].busy = false;
+            tr.peers[0].for_ask = true;
+            rejected(tr, "link.blocked", "Phone: ");
+            tr.peers.push(PeerDevice::new(key, "Sender", "airdrop"));
+            tr.peers[1].busy = true;
+            rejected(tr, "link.busy", "Sender: ");
+            tr.peers[1].busy = false;
+            tr.peers[1].unsupported = true;
+            rejected(tr, "link.blocked", "Sender: ");
+            tr.peers[1].name = key.into();
+            rejected(tr, "link.blocked", "");
+        });
+    }
+
+    #[test]
+    fn air_send_tracks_retry_and_terminal_even_after_the_peer_row_disappears() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+            tr.peers.clear();
+            tr.event(core, &json!({"protocol":"mta","data":{
+                "event":"send","id":"tx","state":"failed"
+            }})).unwrap();
+            assert!(tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"connect"}));
+            assert!(!tr.has_air_offer() && tr.has_air_work());
+            air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+            assert!(tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"sending"}));
+            assert!(tr.radio_activity().0 && !tr.has_air_offer());
+            air(core, tr, json!({"event":"send","id":"tx","state":"failed"}));
+            assert!(tr.finished() && !tr.radio_activity().0 && !tr.has_air_work());
+        });
+    }
+
+    #[test]
+    fn upload_refusal_releases_the_radio_and_records_failure_once() {
+        for listed in [true, false] {
+            with_airdrop(|core, tr| {
+                queue_air(tr, "tx");
+                air(core, tr, json!({"event":"send","id":"tx","state":"finishing"}));
+                assert!(tr.radio_activity().0);
+                if !listed {
+                    tr.peers.clear();
+                }
+                // The built-in transport translates /Upload refusal before dispatch.
+                let failed = json!({"event":"send","id":"tx","state":"failed","reason":"upload_refused"});
+                air(core, tr, failed.clone());
+                air(core, tr, failed);
+                assert!(tr.finished() && !tr.has_air_work() && !tr.radio_activity().0);
+                if listed {
+                    assert!(!tr.peers[0].busy);
+                    assert_eq!(tr.peers[0].state, "failed");
+                } else {
+                    assert!(tr.peers.is_empty() && tr.outcomes.is_empty());
+                }
+                let history = core.history();
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].status, "failed");
+                assert_eq!(history[0].error, "upload_refused");
+            });
+        }
+    }
+
+    #[test]
+    fn upload_refusal_distinguishes_an_early_rejection_from_a_missing_receipt() {
+        for (reason, phase, key) in [
+            ("upload_refused", "upload", "send.notDelivered"),
+            ("upload_refused", "receipt", "send.notDelivered"),
+            ("unconfirmed", "receipt", "send.unconfirmed"),
+        ] {
+            with_airdrop(|core, tr| {
+                queue_air(tr, "tx");
+                let event = json!({"event":"send","id":"tx","state":"failed","reason":reason,"phase":phase});
+                air(core, tr, event);
+                assert_eq!(tr.outcomes["tx"], L::t("send.failed") + &L::t(key));
+                assert_eq!(core.history()[0].error, reason);
+                assert!(tr.finished() && !tr.has_air_work());
+            });
+        }
+    }
+
+    #[test]
+    fn prompt_waits_for_a_live_completed_transfer() {
+        for frame in [
+            json!({"event":"send","id":"tx","state":"sending"}),
+            json!({"event":"send","id":"tx","state":"declined"}),
+            json!({"event":"send","id":"tx","state":"cancelled"}),
+            json!({"event":"send","id":"tx","state":"failed"}),
+            json!({"event":"send","id":"tx","state":"sent","confirmed":false}),
+            json!({"event":"send","id":"tx","state":"done","allFilesSent":false,"sentItems":[]}),
+        ] {
+            with_airdrop(|core, tr| {
+                queue_air(tr, "tx");
+                air(core, tr, frame);
+                assert!(!tr.transfer_succeeded);
+            });
+        }
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            air(core, tr, json!({"event":"send","id":"tx","state":"done"}));
+            assert!(tr.transfer_succeeded);
+            assert!(!Transfers::default().transfer_succeeded);
+        });
+    }
+
+    #[test]
+    fn a_rediscovered_target_cannot_duplicate_a_live_job_or_lose_its_receipt() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "tx");
+            tr.peers[0] = PeerDevice::new("tx", "new name", "airdrop");
+            let duplicate = tr.send(core, vec!["b.txt".into()], vec!["tx".into()]);
+            assert_eq!(duplicate.unwrap_err(), format!("Phone: {}", L::t("link.busy")));
+            assert_eq!(tr.outgoing.len(), 1);
+            tr.peers.clear();
+            air(core, tr, json!({"event":"send","id":"tx","state":"sent","done":80}));
+            assert!(tr.finished() && tr.peers.is_empty() && tr.reset_at.is_empty());
+            let history = core.history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].peer, "Phone");
+            assert_eq!(history[0].status, "done");
+        });
+    }
+
+    #[test]
+    fn air_stop_or_next_ready_clears_a_missed_terminal_without_a_peer_row() {
+        with_airdrop(|core, tr| {
+            for stopped in [true, false] {
+                queue_air(tr, "tx");
+                air(core, tr, json!({"event":"send","id":"tx","state":"asking","phase":"ask"}));
+                tr.peers.clear();
+                tr.clear_worker("xiaomi-lyra");
+                assert!(tr.has_air_offer());
+                if stopped {
+                    tr.air_stopped();
+                } else {
+                    air(core, tr, json!({"event":"ready"}));
+                }
+                assert!(tr.finished() && !tr.has_air_offer());
+            }
+        });
+    }
+
+    #[test]
+    fn air_offer_expiry_releases_only_the_matching_request() {
+        with_airdrop(|core, tr| {
+            for id in ["rx1", "rx2"] {
+                air(core, tr, json!({"event":"asked","id":id,"sender":id,"waits":true}));
+            }
+            air(core, tr, json!({"event":"answered","id":"rx1","how":"expired"}));
+            assert!(!tr.incoming.contains_key("rx1") && tr.has_air_offer());
+            air(core, tr, json!({"event":"answered","id":"rx2","how":"left"}));
+            assert!(tr.finished() && !tr.has_air_offer() && !tr.has_air_work());
+        });
+    }
+
+    #[test]
+    fn radio_yield_tracks_parallel_airdrop_jobs_and_mta() {
+        with_airdrop(|core, tr| {
+            queue_air(tr, "a");
+            queue_air(tr, "b");
+            tr.peers.push(PeerDevice::new("c", "c", "mta2"));
+            assert_eq!(tr.radio_activity(), (false, false));
+            air(core, tr, json!({"event":"send","id":"a","state":"asking","phase":"ask"}));
+            air(core, tr, json!({"event":"send","id":"b","state":"asking","phase":"connect"}));
+            assert!(tr.has_air_offer() && !tr.radio_activity().0);
+            air(core, tr, json!({"event":"send","id":"a","state":"sending"}));
+            assert_eq!(tr.radio_activity(), (true, false));
+            air(core, tr, json!({"event":"send","id":"b","state":"finishing"}));
+            air(core, tr, json!({"event":"send","id":"a","state":"sent"}));
+            tr.peers[2].busy = true;
+            assert_eq!(tr.radio_activity(), (true, true));
+            air(core, tr, json!({"event":"send","id":"b","state":"sent"}));
+            assert_eq!(tr.radio_activity(), (false, true));
+            tr.peers[2].busy = false;
+            assert_eq!(tr.radio_activity(), (false, false));
+        });
+    }
+
+    #[test]
+    fn stopped_lyra_drops_old_radar_and_offer_but_keeps_other_protocols() {
+        with_airdrop(|core, tr| {
+            let id = "mlx:192.168.1.3:1234";
+            let lyra = |data: Value| json!({"protocol":"xiaomi-lyra","data":data});
+            tr.event(core, &lyra(json!({"event":"peer","id":id,"name":"phone"}))).unwrap();
+            tr.event(core, &lyra(json!({"event":"asked","id":"xlyra:1","sender":"phone",
+                "waits":true,"peer":id}))).unwrap();
+            air(core, tr, json!({"event":"peer","id":"fe80::1","name":"iPad"}));
+            assert!(tr.incoming.contains_key("xlyra:1") && tr.links.contains_key(id));
+            tr.clear_worker("xiaomi-lyra");
+            assert!(tr.incoming.is_empty() && !tr.links.contains_key(id));
+            assert_eq!(tr.peers.len(), 1);
+            assert_eq!(tr.peers[0].protocol, "airdrop");
+        });
+    }
+
+    #[test]
+    fn always_accept_needs_the_same_verified_apple_id() {
+        const MINE: &str = "aid:00112233445566778899aabbccddeeff";
+        const OTHER: &str = "aid:ffeeddccbbaa99887766554433221100";
+        with_airdrop(|core, tr| {
+            let mut n = 0;
+            // (accepted without asking, has an "Always accept" button). No engine runs
+            // here, so the answer to an accepted offer comes back as this error.
+            let mut offer = |tr: &mut Transfers, account: Value| {
+                n += 1;
+                let id = format!("r{n}");
+                match tr.event(core, &json!({"protocol":"airdrop","data":{"event":"asked","id":id,
+                    "sender":"Ivan's iPhone","model":"iPhone","peer":format!("fe80::{n}"),
+                    "waits":true,"contact":false,"account":account}}))
+                {
+                    Err(e) => { assert!(e.contains("not active"), "{e}"); (true, false) }
+                    Ok(_) => (false, matches!(&tr.incoming[&id].deferred,
+                        Some(ToastPayload::Ask { allow_always: true, .. }))),
+                }
+            };
+            let list = || core.settings().unwrap().always_accept;
+            // Not verified: asks, and offers no button.
+            assert_eq!(offer(tr, Value::Null), (false, false));
+            assert!(core.settings().unwrap().recent_senders.is_empty());
+            // An entry from an older version: a phone without a verified Apple ID still
+            // asks, the first one with it completes the entry.
+            core.update_settings(&json!({"AlwaysAccept":["Ivan's iPhone|iPhone"]})).unwrap();
+            assert_eq!(offer(tr, Value::Null), (false, false));
+            assert_eq!(list(), ["Ivan's iPhone|iPhone"]);
+            assert!(offer(tr, json!(MINE)).0);
+            let mine = format!("Ivan's iPhone|iPhone|{MINE}");
+            assert_eq!(list(), [mine.clone()]);
+            assert_eq!(core.settings().unwrap().recent_senders, [mine.clone()]);
+            // From now on the same name on another iPhone asks.
+            assert!(offer(tr, json!(MINE)).0);
+            assert_eq!(offer(tr, json!(OTHER)), (false, true));
+            assert_eq!(offer(tr, Value::Null), (false, false));
+            assert_eq!(list(), [mine]);
+        });
     }
 
     #[test]
@@ -1626,6 +2058,60 @@ mod transfer_parity {
     }
 
     #[test]
+    fn camera_asks_override_compatibility_model_only_for_display() {
+        for (protocol, name, model, expected) in [
+            ("airdrop", "Nikon ZR", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon ZR", "", "camera"),
+            ("airdrop", "Nikon ZR", "iPhone16,1", "camera"),
+            ("airdrop", "Nikon Zf", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon Z8", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon Z9", "MacBookPro18,1", "camera"),
+            ("airdrop", "RICOH GR", "MacBookPro18,1", "camera"),
+            ("airdrop", "RICOH GR III", "RICOH GR III", "camera"),
+            ("airdrop", "RICOH GR IIIx", "", "camera"),
+            ("airdrop", "RICOH GR IV", "iPhone16,1", "camera"),
+            ("airdrop", "Ricoh GR III", "", "camera"),
+            ("airdrop", "Ricoh GR IIIx", "", "camera"),
+            ("airdrop", "Ricoh GR IV", "", "camera"),
+            ("airdrop", "GR III", "", "camera"),
+            ("airdrop", "GR IIIx", "", "camera"),
+            ("airdrop", "GR IV", "", "camera"),
+            ("airdrop", "RICOH GR IV Pro", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Ricoh GR IIIx Studio", "iPhone16,1", "phone"),
+            ("airdrop", "RICOH GR II", "iPhone16,1", "camera"),
+            ("airdrop", "Studio", "RICOH GR III", "phone"),
+            ("localsend", "RICOH GR III", "Windows", "desktop"),
+            ("airdrop", "Nikon ZR Pro", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Nikon Z f", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon Zoe Phone", "iPhone16,1", "phone"),
+            ("airdrop", "Nikon Zoe's iPhone", "iPhone16,1", "phone"),
+            ("airdrop", "Nikon Z70", "MacBookPro18,1", "laptop"),
+            ("airdrop", "Studio", "Nikon ZR", "phone"),
+            ("airdrop", "Canon EOS R5", "MacBookPro18,1", "camera"),
+            ("airdrop", "Nikon D850", "MacBookPro18,1", "camera"),
+            ("localsend", "Nikon ZR", "Windows", "desktop"),
+            ("localsend", "Canon EOS R5", "Windows", "desktop"),
+        ] {
+            let mut tr = Transfers::default();
+            let mut peer = PeerDevice::new("fixture", name, protocol);
+            peer.model = model.into();
+            tr.peers.push(peer);
+            assert_eq!(tr.devices(&Settings::default())[0]["deviceKind"], expected);
+        }
+        for sender in ["Nikon ZR", "RICOH GR", "RICOH GR III", "Ricoh GR IIIx", "GR IV"] {
+            with_airdrop(|core, tr| {
+                air(core, tr, json!({"event":"asked","id":"rx","sender":sender,
+                    "model":"MacBookPro18,1","waits":true}));
+                let rows = tr.devices(&Settings::default());
+                assert_eq!(rows[0]["deviceKind"], "camera", "{sender}");
+                assert_eq!(rows[0]["ask"]["model"], "MacBookPro18,1");
+                assert_eq!(rows[0]["protocol"], "airdrop");
+                assert_eq!(rows[0]["forAsk"], true);
+            });
+        }
+    }
+
+    #[test]
     fn reverse_receive_recovers_progress_after_missed_ask() {
         with_airdrop(|core, tr| {
             air(core, tr, json!({"event":"incoming","id":"rx","address":"fe80::9","done":50,"total":100}));
@@ -1672,23 +2158,40 @@ mod transfer_parity {
     }
 
     #[test]
-    fn reverse_receive_send_feedback_expires_without_removing_live_phone() {
-        for (state, ms) in [("sent", 3500), ("cancelled", 2200)] {
+    fn airdrop_send_feedback_releases_the_peer_and_keeps_upload_failures_visible() {
+        for (state, expiry) in [("sent", Some(3500)), ("cancelled", Some(2200)), ("failed", None)] {
             with_airdrop(|core, tr| {
                 let mut p = PeerDevice::new("phone","phone","airdrop");
                 p.busy = true;
+                p.state = "finishing".into();
                 tr.peers.push(p);
                 tr.outgoing.insert("tx".into(), Outgoing {
-                    device:"phone".into(), items:vec!["a.txt".into()], relay_from:None,
+                    device:"phone".into(), peer_name:"phone".into(), air:Some(AirSend::Transferring), items:vec!["a.txt".into()], relay_from:None,
                     progress:0., armed:None, meter:Meter::default(),
                 });
                 let before = Instant::now();
-                air(core, tr, json!({"event":"send","id":"tx","state":state}));
-                assert!(!tr.reset_completed(before + std::time::Duration::from_millis(ms-1)));
-                assert_eq!(tr.peers[0].state, state);
-                assert!(tr.reset_completed(Instant::now() + std::time::Duration::from_millis(ms)));
-                assert_eq!(tr.peers[0].state, "");
-                assert!(tr.finished());
+                let mut event = json!({"event":"send","id":"tx","state":state});
+                if state == "failed" {
+                    event["reason"] = json!("upload_refused");
+                }
+                assert!(tr.radio_activity().0);
+                air(core, tr, event.clone());
+                assert!(tr.finished() && !tr.has_air_work() && !tr.peers[0].busy);
+                if let Some(ms) = expiry {
+                    assert!(!tr.reset_completed(before + std::time::Duration::from_millis(ms-1)));
+                    assert_eq!(tr.peers[0].state, state);
+                    assert!(tr.reset_completed(Instant::now() + std::time::Duration::from_millis(ms)));
+                    assert_eq!(tr.peers[0].state, "");
+                } else {
+                    air(core, tr, event);
+                    assert!(!tr.reset_completed(Instant::now() + std::time::Duration::from_secs(5)));
+                    assert_eq!(tr.peers[0].state, "failed");
+                    assert_eq!(tr.outcomes["phone"], L::t("send.failed") + &L::t("send.notDelivered"));
+                    let history = core.history();
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(history[0].status, "failed");
+                    assert_eq!(history[0].error, "upload_refused");
+                }
             });
         }
     }
@@ -1742,6 +2245,8 @@ mod transfer_parity {
             }
             x.outgoing.insert("job".into(), Outgoing {
                 device: "test".into(),
+                peer_name: "Phone".into(),
+                air: Some(AirSend::Connecting),
                 relay_from: Some(RelayOrigin { from: "Tablet".into(), cleanup }),
                 items, progress: 0., armed: None, meter: Meter::default(),
             });
@@ -1750,6 +2255,59 @@ mod transfer_parity {
             }})).unwrap();
             assert_eq!(path.exists(), keep || stale);
         }
+    }
+
+    fn check_stalled_rate(expire_by_timer: bool) {
+        use std::time::Duration;
+        let mut meter = Meter::default();
+        let t = Instant::now();
+        meter.update(0, t);
+        meter.update(4096, t + Duration::from_millis(500));
+        meter.update(4096, t + Duration::from_secs(2));
+        assert!(!meter.expire(t + Duration::from_millis(2499)));
+        let deadline = t + Duration::from_millis(2500);
+        if expire_by_timer {
+            assert!(meter.expire(deadline));
+        } else {
+            meter.update(4096, deadline);
+        }
+        assert!(meter.previous.is_none());
+        meter.update(4096, t + Duration::from_secs(3));
+        assert!(meter.previous.is_none());
+        assert_eq!(meter.done, 4096);
+        assert_eq!(meter.label("42%".into(), true), "42%");
+        assert!(!meter.expire(t + Duration::from_secs(3)));
+        meter.update(8192, t + Duration::from_secs(4));
+        assert!(meter.rate.is_none());
+        meter.update(9216, t + Duration::from_millis(4500));
+        assert_eq!(meter.label("50%".into(), true), "50% · 2.0 KB/s");
+    }
+
+    #[test]
+    fn stalled_rate_expires_once_and_resumes_without_old_samples() {
+        check_stalled_rate(true);
+    }
+
+    #[test]
+    fn duplicate_progress_expires_rate_without_reseeding_it() {
+        check_stalled_rate(false);
+    }
+
+    #[test]
+    fn mixed_history_counts_directory_progress_without_double_counting_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file.txt");
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"abc").unwrap();
+        std::fs::write(dir.join("child.txt"), b"12345").unwrap();
+        let file = file.to_string_lossy().into_owned();
+        let dir = dir.to_string_lossy().into_owned();
+        let bytes = |paths, sent| outgoing_records("peer", paths, "done", "", sent)[0].bytes;
+        assert_eq!(bytes(vec![file.clone(), dir.clone()], 8), 8);
+        assert_eq!(bytes(vec![file.clone(), dir.clone()], 0), 3);
+        assert_eq!(bytes(vec![dir], 5), 5);
+        assert_eq!(bytes(vec![file], 8), 3);
     }
 
     #[test]
@@ -1775,6 +2333,8 @@ mod transfer_parity {
             "job".into(),
             Outgoing {
                 device: "test".into(),
+                peer_name: "Phone".into(),
+                air: Some(AirSend::Connecting),
                 relay_from: None,
                 items: vec!["a.txt".into(), "b.txt".into()],
                 progress: 0.,
@@ -1794,28 +2354,6 @@ mod transfer_parity {
             .iter()
             .any(|r| r.status == "failed" && r.paths == ["a.txt"]));
     }
-}
-
-#[test]
-fn radio_yield_tracks_parallel_airdrop_jobs_and_mta() {
-    let mut tr = Transfers::default();
-    for (id, protocol) in [("a","airdrop"),("b","airdrop"),("c","mta2")] {
-        tr.peers.push(PeerDevice::new(id,id,protocol));
-    }
-    tr.peers[0].busy = true;
-    tr.peers[0].state = "asking".into();
-    assert_eq!(tr.radio_activity(), (false,false));
-    tr.peers[0].state = "sending".into();
-    assert_eq!(tr.radio_activity(), (true,false));
-    tr.peers[1].busy = true;
-    tr.peers[1].state = "finishing".into();
-    tr.peers[0].busy = false;
-    tr.peers[2].busy = true;
-    assert_eq!(tr.radio_activity(), (true,true));
-    tr.peers[1].busy = false;
-    assert_eq!(tr.radio_activity(), (false,true));
-    tr.peers[2].busy = false;
-    assert_eq!(tr.radio_activity(), (false,false));
 }
 
 #[test]

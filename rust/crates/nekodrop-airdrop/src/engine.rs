@@ -214,6 +214,7 @@ impl Incoming {
         urls: &[String],
         waits: bool,
         contact: bool,
+        account: Option<String>,
         icon: String,
         address: Option<String>,
     ) -> (Arc<Accepted>, Option<oneshot::Receiver<bool>>) {
@@ -232,7 +233,7 @@ impl Incoming {
         self.events.say(
             "asked",
             json!({"id": key, "sender": sender, "model": model, "files": fl, "links": urls.len(), "urls": urls,
-                   "contact": contact, "icon": icon, "total": total, "waits": waits, "peer": address, "address": address}),
+                   "contact": contact, "account": account, "icon": icon, "total": total, "waits": waits, "peer": address, "address": address}),
         );
         (acc, rx)
     }
@@ -299,7 +300,7 @@ impl Incoming {
                 if self.settings.lock().unwrap_or_else(|e| e.into_inner()).ask {
                     return None;
                 }
-                let (a, _) = self.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), address.clone());
+                let (a, _) = self.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), address.clone());
                 self.answered(&a, "accepted");
                 a
             }
@@ -393,6 +394,15 @@ impl Incoming {
     }
 
     pub fn stored(&self, acc: &Accepted, names: &[Stored]) {
+        self.finish_store(acc, names, None);
+    }
+
+    pub(crate) fn stored_upload(&self, acc: &Accepted, names: &[Stored], bytes: u64,
+                                received: Duration, ack_sent: bool) {
+        self.finish_store(acc, names, Some((bytes, received, ack_sent)));
+    }
+
+    fn finish_store(&self, acc: &Accepted, names: &[Stored], upload: Option<(u64, Duration, bool)>) {
         if !self.finish_upload(acc) { return; }
         let preserve = self.settings.lock().unwrap_or_else(|e| e.into_inner()).preserve_timestamps;
         let mut times = Map::new();
@@ -413,6 +423,13 @@ impl Incoming {
                                 "peer": acc.addr(), "address": acc.addr()});
         if !times.is_empty() {
             fields["times"] = Value::Object(times);
+        }
+        // Keep timing tied to this request, even when another upload finishes
+        // concurrently or the response could not be written after committing.
+        if let Some((bytes, received, ack_sent)) = upload {
+            fields["bytes"] = json!(bytes);
+            fields["receive_ms"] = json!(received.as_millis());
+            fields["ack_sent"] = json!(ack_sent);
         }
         self.events.say("stored", fields);
     }
@@ -467,9 +484,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stored_upload_keeps_timing_on_the_request_even_if_ack_failed() {
+        let (inc, buf) = incoming();
+        let (a, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None);
+        inc.answered(&a, "accepted");
+        inc.upload_started(Some(a.clone()), Some(42), None).unwrap();
+        inc.stored_upload(&a, &[], 42, Duration::from_millis(17), false);
+        inc.failed(&a, "late error");
+        let stored: Vec<Value> = String::from_utf8_lossy(&buf.lock().unwrap())
+            .lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["event"] == "stored").collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0]["id"], a.key.as_str());
+        assert_eq!(stored[0]["bytes"], 42);
+        assert_eq!(stored[0]["receive_ms"], 17);
+        assert_eq!(stored[0]["ack_sent"], false);
+        assert!(lost_reasons(&buf).is_empty());
+    }
+
+    #[test]
     fn incoming_has_priority_from_offer_until_last_transfer_ends() {
         let (inc, _) = incoming();
-        let offer = || inc.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), None).0;
+        let offer = || inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None).0;
         assert!(!inc.busy());
         let first = offer();
         assert!(inc.busy());
@@ -490,7 +526,7 @@ pub(crate) mod tests {
     #[test]
     fn link_sidecar_does_not_reopen_a_completed_receive() {
         let (inc, buf) = incoming();
-        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), None);
+        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None);
         inc.stored(&acc, &[]);
         acc.links_stored.store(true, Ordering::Release);
         let len = buf.lock().unwrap().len();
@@ -504,7 +540,7 @@ pub(crate) mod tests {
     #[test]
     fn cancel_in_preparation_rejects_late_upload_exactly_once() {
         let (inc, buf) = incoming();
-        let (a, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), None);
+        let (a, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None);
         inc.answered(&a, "accepted");
         assert!(inc.cancel(&a.key));
         assert!(!inc.busy());
@@ -522,7 +558,7 @@ pub(crate) mod tests {
     #[test]
     fn abandoned_ask_is_lost_once_and_not_after_upload() {
         let (inc, buf) = incoming();
-        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), None);
+        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None);
         inc.ask_abandoned(&acc);
         inc.ask_abandoned(&acc);
         assert_eq!(lost_reasons(&buf), vec!["connection lost before upload".to_string()]);
@@ -530,7 +566,7 @@ pub(crate) mod tests {
         assert!(acc.uploading.load(Ordering::Acquire));
 
         let (inc, buf) = incoming();
-        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, String::new(), None);
+        let (acc, _) = inc.open(Value::Null, Value::Null, &[], &[], false, false, None, String::new(), None);
         assert!(inc.upload_started(Some(acc.clone()), None, None).is_some());
         inc.ask_abandoned(&acc);
         assert!(lost_reasons(&buf).is_empty());

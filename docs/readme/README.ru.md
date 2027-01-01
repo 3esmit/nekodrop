@@ -2,9 +2,12 @@
   <img src="../../app/assets/nekodrop.png" width="128" alt="nekodrop">
 </p>
 
-<h1 align="center">nekodrop</h1>
-
-<p align="center"><a href="../wiki/MCP-en.md">MCP · v3.4.1 Preview</a></p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../app/assets/wordmark-dark.svg">
+    <img src="../../app/assets/wordmark.svg" width="320" alt="nekodrop">
+  </picture>
+</h1>
 
 <p align="center">
   <b>Нативный AirDrop на Windows через встроенный Wi-Fi адаптер ноутбука без отключения интернета —<br>плюс OPPO Share, Xiaomi Share, Google Quick Share, Huawei Share, LocalSend и межэкосистемный ретранслятор по правилам.</b><br>
@@ -16,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://nekodrop.studiozhe.com/">Официальный сайт</a> · <a href="../../../../releases/latest">Скачать</a> · <a href="../ARCHITECTURE.md">Архитектура</a> · <a href="../COMPATIBILITY.md">Совместимость карт</a> · <a href="#адаптация-вашей-wi-fi-карты">Адаптировать карту</a> · <a href="../SPONSOR.md">Субсидии на железо</a> · <a href="../../CHANGELOG.md">История изменений</a>
+  <a href="https://nekodrop.studiozhe.com/">Официальный сайт</a> · <a href="../../../../releases/latest">Скачать</a> · <a href="../ARCHITECTURE.md">Архитектура</a> · <a href="../COMPATIBILITY.md">Совместимость карт</a> · <a href="#адаптация-вашей-wi-fi-карты">Адаптировать карту</a> · <a href="../SPONSOR.md">Субсидии на железо</a> · <a href="../wiki/MCP-en.md">ИИ-ассистент · MCP</a> · <a href="../../CHANGELOG.md">История изменений</a>
 </p>
 
 <p align="center">
@@ -65,7 +68,39 @@
   <sub>Реальное железо: стоковый iPhone (без приложений) ↔ Windows 11 со встроенной Intel AX201, Wi-Fi работает непрерывно.</sub>
 </p>
 
-**[v3.6.5 · Изменения с версии 3.6.0](../../CHANGELOG.md)**
+## v3.8.6 Stable · Что изменилось с версии 3.7.4
+
+Исправлена проблема безопасности: устройство с тем же именем могло выдать себя за то, от которого вы всегда принимаете файлы. Рекомендуем обновиться. Добавлены поддержка программ чтения с экрана, новые типы защиты Wi-Fi и обмен по локальной сети на ПК с ARM64.
+
+<details>
+<summary><strong>Подробный список изменений</strong> · Безопасность, интерфейс, сеть, карты Wi-Fi, установка</summary>
+
+**Обновление с v3.7.4** включает всё из предварительных версий v3.8.0–v3.8.5 и из этого выпуска.
+
+#### Исправление безопасности, обновление рекомендуется всем
+
+- Функция «Всегда принимать» для AirDrop сверяла только имя и модель, которые сообщает отправитель, поэтому другое устройство с тем же именем могло передать файлы без запроса. Теперь проверяется и сертификат Apple ID, выданный Apple: файлы принимаются автоматически, только если совпадают имя, модель и Apple ID. Добавленные ранее устройства не нужно добавлять заново: запись дополнится при следующей передаче, прошедшей проверку. Если Apple ID проверить нельзя, запрос появляется каждый раз.
+- Автоматический приём от контактов теперь требует такой же проверки. Спасибо пользователю, который сообщил о проблеме конфиденциально.
+- Обновлены ZIP, zbus и другие зависимости, известные уязвимости проверяются каждую неделю ([#865](https://github.com/zheznanohana/nekodrop/issues/865), [#866](https://github.com/zheznanohana/nekodrop/issues/866), [#867](https://github.com/zheznanohana/nekodrop/issues/867), спасибо [tomacco](https://github.com/tomacco)).
+
+#### Основные изменения
+
+- **Доступность:** интерфейс поддерживает программы чтения с экрана и управление с клавиатуры.
+- **Окно:** главная панель, открытая из трея, закрывается щелчком снаружи ([#817](https://github.com/zheznanohana/nekodrop/issues/817)). В настройках появился выход из программы при закрытии главной панели, по умолчанию он выключен ([#842](https://github.com/zheznanohana/nekodrop/issues/842), спасибо [abdellatifmht](https://github.com/abdellatifmht)).
+- **Сеть:** в режиме «Wi-Fi и AirDrop вместе» добавлены WPA3-SAE H2E, GCMP и WAPI, а также корпоративные сети и настройки WEP, WPA и TKIP из Windows.
+- **Intel AC 9560** (8086:A370) остаётся в сети на любом канале роутера ([#815](https://github.com/zheznanohana/nekodrop/issues/815), спасибо [LLuptak](https://github.com/LLuptak)), уровень повышен до Platinum ([#809](https://github.com/zheznanohana/nekodrop/issues/809), спасибо [tfytdyit](https://github.com/tfytdyit)).
+- **MT7921 / MT7922:** улучшены инициализация, сброс при смене канала и приём кадров не по порядку. Состояние восстановления карты сохраняется после перезапуска службы ([#803](https://github.com/zheznanohana/nekodrop/issues/803), [#826](https://github.com/zheznanohana/nekodrop/issues/826), [#829](https://github.com/zheznanohana/nekodrop/issues/829), [#835](https://github.com/zheznanohana/nekodrop/issues/835), [#839](https://github.com/zheznanohana/nekodrop/issues/839), спасибо [YoungSx](https://github.com/YoungSx)).
+- **Передача:** изменено чтение данных движка AirDrop из-за сбоев после запуска ([#822](https://github.com/zheznanohana/nekodrop/issues/822), спасибо [nitori258](https://github.com/nitori258)). Huawei Share учитывает автоматический приём от всех ([#827](https://github.com/zheznanohana/nekodrop/issues/827), спасибо [xiaweiii](https://github.com/xiaweiii)). Исправлены ярлыки ссылок и нумерация Live Photo ([#852](https://github.com/zheznanohana/nekodrop/issues/852), [#853](https://github.com/zheznanohana/nekodrop/issues/853), [#854](https://github.com/zheznanohana/nekodrop/issues/854), спасибо [charleszhang309](https://github.com/charleszhang309)).
+- **Установка:** на Windows on ARM64 автоматически устанавливается только обмен по локальной сети ([#857](https://github.com/zheznanohana/nekodrop/issues/857), [#858](https://github.com/zheznanohana/nekodrop/issues/858), спасибо [redreamality](https://github.com/redreamality)). При ошибке установки компонентов установщик больше не сообщает об успехе ([#845](https://github.com/zheznanohana/nekodrop/issues/845), [#847](https://github.com/zheznanohana/nekodrop/issues/847)).
+- **ИИ-ассистенты** могут работать с передачами, буфером обмена, историей, настройками, картами, плагинами и обновлениями.
+
+[Все коммиты от v3.7.4 до v3.8.6](https://github.com/zheznanohana/nekodrop/compare/v3.7.4...v3.8.6) · [Описания v3.7.4 и более ранних версий](../../CHANGELOG.md)
+
+</details>
+
+## Связанные устройства
+
+Нажмите правой кнопкой на устройство поблизости и выберите **Связанные устройства**, чтобы собрать на одной карточке несколько способов связи с ним. При каждой отправке для карточки используется один явно выбранный способ. Подробнее: [использование](../USAGE.md#linked-devices) · [ручная проверка](../LINKED-DEVICES.md) (на английском).
 
 ## Одно приложение — шесть протоколов обмена
 
@@ -88,14 +123,24 @@
 - **Эффекты Windows Fluent и единая боковая панель:** нативная поддержка **Mica / Mica Alt / Acrylic** (с учётом системной прозрачности и высокой контрастности), мгновенное переключение Системная / Тёмная / Светлая тема, живая настройка скругления карточек и пакеты тем. Главная и Настройки объединены в одно плавно раскрывающееся окно, доступны радар / список / сетка и вид «как в Finder».
 - **Расширенные уведомления Windows:** предпросмотр фото, обложки видео, заголовки и превью ссылок Bilibili (`b23.tv`) и YouTube — принять, отклонить, открыть или скопировать можно прямо из уведомления.
 
-> Текущая стабильная версия — **v3.4.0**. Установка поверх предыдущей версии сохраняет настройки, учётные записи, историю и плагины. Прежний клиент WPF доступен в выпуске [v3.2.0](https://github.com/zheznanohana/nekodrop/releases/tag/v3.2.0).
+> Текущая стабильная версия — **v3.9.4**. Установка поверх предыдущей версии сохраняет настройки, учётные записи, историю и плагины. Прежний клиент WPF доступен в выпуске [v3.2.0](https://github.com/zheznanohana/nekodrop/releases/tag/v3.2.0).
+
+## ИИ-ассистент · MCP ([v3.5.0 Stable](https://github.com/zheznanohana/nekodrop/releases/tag/v3.5.0))
+
+В новых установках MCP по умолчанию включён в режиме «только чтение». Нажмите на значок молнии и скопируйте подсказку для настройки в свой ИИ-клиент. Можно спросить, почему телефон не видит ПК, просмотреть офлайн-вики и этапы передачи или сравнить временные параметры радио. Можно проверить передачу туда и обратно между двумя ПК или с помощью телефона. Подключите инструменты GitHub, чтобы подготовить issue или PR с исправлением.
+
+Настраивайте буферы в КиБ, сохраняйте и восстанавливайте профили `.nekotune`, устанавливайте [эксперименты для адаптеров](../wiki/Experiments.md) из магазина или локального файла.
+
+[![Архитектура MCP в nekodrop: 22 локальных инструмента для наблюдения, экспериментов и отката](../wiki/mcp-architecture.svg)](../wiki/MCP-en.md)
+
+[Настройка клиента, разрешения и проверка →](../wiki/MCP-en.md)
 
 ## Главные особенности
 
 - **До 74,6 МБ/с напрямую:** нативный Rust-движок AirDrop v3 передал файл 846 МБ на скорости **74,6 МБ/с** (~на 30% быстрее). Подтверждённые замеры: **53 МБ/с** в обе стороны на Intel AX201 (0 потерь), **~48 МБ/с** на MediaTek MT7922 и **25,8 МБ/с** кросс-канальный одновременный приём / **~32 МБ/с** A-MPDU отправка на Intel BE200 Wi-Fi 7 ([тесты](#скорость)).
 - **Wi-Fi остаётся в сети + 100% user-mode без драйверов ядра:** **одновременный режим** на Intel и MediaTek (MT7902 / MT7925 / MT7922 / MT7920) с сохранением исходного MAC-адреса. Работает через UMDF-прокси и 5 C / C++ user-mode бэкендов — **не нужно отключать Secure Boot или включать Test Signing**, возврат штатного Wi-Fi в один клик.
 - **Удобство на уровне системы:** пункт первого уровня в меню Проводника Windows 11 (**Отправить через nekodrop**), плавающее окно у края экрана (перетаскивание файлов, ссылок и веб-картинок на одно или несколько устройств), вставка `Ctrl+V` (файлы / скриншоты / текст), системная панель «Поделиться» и автосортировка входящих файлов по типам.
-- **Модульный магазин плагинов + песочница AppContainer:** все протоколы кроме AirDrop включаются по желанию. Поддержка [официального магазина](https://github.com/zheznanohana/nekodrop-store) (подпись индекса ECDSA P-256) и расширений `ui-bar` / `ui-menu`; сторонние модули изолированы в **Windows AppContainer**. Интерфейс на **9 языках** с мгновенным переключением.
+- **Модульный магазин плагинов + песочница AppContainer:** все протоколы кроме AirDrop включаются по желанию. Поддержка [официального магазина](https://github.com/zheznanohana/nekodrop-store) (подпись индекса ECDSA P-256) и расширений `ui-bar` / `ui-menu`; сторонние модули изолированы в **Windows AppContainer**. Интерфейс на **10 языках** с мгновенным переключением.
 - **Продвинутые опции и автообслуживание:** опциональные **Wi-Fi 6 (HE)** и ускорение тракта данных для Intel (156–200 Мбит/с), автообновление Stable / Preview (зеркала GitHub + SHA-256) и watchdog службы.
 
 ## Текущая архитектура
@@ -167,6 +212,7 @@
 | **MediaTek** | `mtradio` | MT7925 / AMD RZ717<br><sub>14C3:7925 14C3:0717</sub> | Одновременно / По запросу (5 GHz) | <img src="../badges/tier-diamond.png" alt="Diamond" height="24"><br><sub>TX / RX: 40.25 / 14.85 MB/s [#547](https://github.com/zheznanohana/nekodrop/issues/547)</sub> |
 | **MediaTek** | `mtradio` | MT7902<br><sub>14C3:7902</sub> | Одновременно / По запросу (5 GHz) | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>[#34](https://github.com/zheznanohana/nekodrop/issues/34) [#47](https://github.com/zheznanohana/nekodrop/issues/47)</sub> |
 | **MediaTek** | `mtkradio` | MT7920<br><sub>14C3:7920</sub> | Одновременно / По запросу (5 GHz) | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>[#490](https://github.com/zheznanohana/nekodrop/issues/490) [#505](https://github.com/zheznanohana/nekodrop/issues/505)</sub> |
+| **MediaTek** | `mtkradio` | MT7921<br><sub>14C3:7961 · SUBSYS_46801A3B&REV_00</sub> | Одновременно / По запросу (5 GHz) | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#537](https://github.com/zheznanohana/nekodrop/issues/537) [#644](https://github.com/zheznanohana/nekodrop/issues/644)</sub> |
 | **MediaTek** | `mtkradio` | MT7921 / AMD RZ608<br><sub>14C3:7961 14C3:0608</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#623](https://github.com/zheznanohana/nekodrop/issues/623) [#643](https://github.com/zheznanohana/nekodrop/issues/643) [#644](https://github.com/zheznanohana/nekodrop/issues/644)</sub> |
 | **MediaTek** | `mtradio` | MT7927 / AMD RZ738<br><sub>14C3:7927 14C3:6639 14C3:0738</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 | **Realtek** | `devourer` | RTL8852CE<br><sub>10EC:C852</sub> | По запросу | <img src="../badges/tier-gold.png" alt="Gold" height="24"> |
@@ -177,16 +223,25 @@
 | **Realtek** | `devourer` | RTL8822CE<br><sub>10EC:C822</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 | **Realtek** | `devourer` | RTL8821CE<br><sub>10EC:C821</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#565](https://github.com/zheznanohana/nekodrop/issues/565)</sub> |
 | **Realtek** | `devourer` | RTL8832CU / RTL8852CU · USB<br><sub>2357:0150</sub> | По запросу · USB | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>[#531](https://github.com/zheznanohana/nekodrop/issues/531)</sub> |
+| **Realtek** | `devourer` | MSI GUAXE54 · RTL8852CU · USB<br><sub>0DB0:991D</sub> | По запросу · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#840](https://github.com/zheznanohana/nekodrop/issues/840)</sub> |
 | **Realtek** | `devourer` | RTL8821CU · USB<br><sub>0BDA:C820 · MI_02</sub> | По запросу · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#525](https://github.com/zheznanohana/nekodrop/issues/525) [#599](https://github.com/zheznanohana/nekodrop/issues/599)</sub> |
-| **Realtek** | `devourer` | RTL8851BU · USB<br><sub>0BDA:B851 · MI_02</sub> | По запросу · USB | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"> |
+| **Realtek** | `devourer` | RTL8851BU · USB<br><sub>0BDA:B851 · MI_02</sub> | По запросу · USB | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>[#775](https://github.com/zheznanohana/nekodrop/issues/775) [#779](https://github.com/zheznanohana/nekodrop/issues/779)</sub> |
 | **Realtek** | `devourer` | RTL8811CU · USB<br><sub>0BDA:C811</sub> | По запросу · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#614](https://github.com/zheznanohana/nekodrop/issues/614)</sub> |
-| **Intel** | `iwmradio` | AC 9560 · Jefferson Peak<br><sub>8086:A370</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#653](https://github.com/zheznanohana/nekodrop/issues/653) [#659](https://github.com/zheznanohana/nekodrop/issues/659)</sub> |
+| **UGREEN** | `aicradio` | AIC8800DC · USB<br><sub>A69C:88DE</sub> | По запросу · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
+| **Intel** | `iwmradio` | AC 9560 · Jefferson Peak<br><sub>8086:A370</sub> | Одновременно / По запросу 🧪 | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>[#653](https://github.com/zheznanohana/nekodrop/issues/653) [#659](https://github.com/zheznanohana/nekodrop/issues/659) [#799](https://github.com/zheznanohana/nekodrop/issues/799) [#809](https://github.com/zheznanohana/nekodrop/issues/809) [#815](https://github.com/zheznanohana/nekodrop/issues/815)</sub> |
 | **Intel** | `iwmradio` | AC 9260 · Thunder Peak<br><sub>8086:2526</sub> | По запросу | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>[#777](https://github.com/zheznanohana/nekodrop/issues/777)</sub> |
+| **Intel** | `iwmradio` | AC 8265 · 8000 family<br><sub>8086:24FD</sub> | По запросу 🧪 | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>Экспериментально: запуск, двусторонняя передача и возврат адаптера ещё не проверены на реальном 8265.</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |
+| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0FB105B</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · 80001EAC</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#743](https://github.com/zheznanohana/nekodrop/issues/743)</sub> |
+| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0E617AA</sub> | Одновременно / По запросу 🧪 | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 
 **[Поддержка и тесты ↗](https://nekodrop.studiozhe.com/cards/?lang=ru)** · Поддерживается / В работе / Не поддерживается · 2026-12-26
 <!-- cards:end -->
+
+> **USB-адаптеры (экспериментально):** работают только в режиме «AirDrop только при обмене». Для привязки WinUSB и перехвата нужны права администратора; пока карту использует AirDrop, Wi-Fi на ней отключён, затем она возвращается драйверу производителя. Подробности по каждой модели — в разделе [«Совместимость карт»](../COMPATIBILITY.md).
+
+> **Внимание, RTL8821CU:** **отключите встроенный в карту Bluetooth (`MI_00`) и используйте внешний BLE-адаптер с поддержкой роли LE Peripheral.** При включённом Bluetooth-драйвере Realtek радиомодуль зависает на `polling FW boot`. Кроме того, встроенный Bluetooth не поддерживает роль LE Peripheral, поэтому адаптер может установиться, но устройства не будут находиться. Измеренная скорость — около 1,5–2,9 МБ/с.
 
 > **Повышение и понижение:** Карта повышается в уровне (Bronze → Silver → Gold → Platinum → Diamond) после подтверждения диагностическим отчётом и замерами скорости; при серьёзных неисправленных регрессиях уровень может быть снижен.
 > Неуказанные карты не поддерживают AWDL. Полный список PCI ID, прошивок и руководство по портированию: **[Совместимость карт](../COMPATIBILITY.md)** · **[Статус и портирование](../CARDS.md)**.
@@ -230,7 +285,7 @@
 <table>
   <tr>
     <td align="center"><img src="../screenshots/gpui-home-en.png" width="295" alt="Новая главная панель Rust + GPUI: радар, перетаскивание и история"><br><sub>Новый главный экран GPUI: Fluent, радар и перетаскивание</sub></td>
-    <td align="center"><img src="../screenshots/gpui-settings-en.jpg" width="460" alt="Новое единое окно настроек Rust + GPUI"><br><sub>Раскрытая боковая панель: Mica, акцентные цвета и скругление карточек</sub></td>
+    <td align="center"><img src="../screenshots/gpui-settings-en.png" width="460" alt="Новое единое окно настроек Rust + GPUI"><br><sub>Раскрытая боковая панель: Mica, акцентные цвета и скругление карточек</sub></td>
   </tr>
 </table>
 
@@ -270,7 +325,7 @@
 
 ## Лицензия
 
-**GPL-2.0** ([LICENSE](../../LICENSE)); встроенные сторонние компоненты сохраняют собственные лицензии ([подробнее](../CREDITS.md#license)).
+**GPL-2.0** ([LICENSE](../../LICENSE)) с [исключением для компоновки с GPUI](../GPUI.md#gplv2-linking-exception) для десктопного клиента. [Лицензии сторонних компонентов](../CREDITS.md#license) остаются без изменений.
 
 ### Отказ от ответственности и товарные знаки
 

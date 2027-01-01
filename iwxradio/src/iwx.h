@@ -18,6 +18,7 @@
  * inside synchronous firmware commands. */
 #pragma once
 #include "iwx_listener.h"
+#include "so_gf_ba.h"
 #include "be201_tx_agg.h"
 
 #include <array>
@@ -36,6 +37,7 @@
  * contract: shared with KernelDevice and future backends, which need none of
  * the headers above. */
 #include "radio_backend.h"
+#include "sta_rsn.h"
 /* Host-side Block Ack receive reordering (rx_reorder.h; RxFrame comes from
  * radio_backend.h above). */
 #include "rx_reorder.h"
@@ -229,10 +231,19 @@ public:
     _sta.ap_he = p.ap_he;
   }
   bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]);
+  bool sta_tkip() const;
+  bool sta_gcmp() const { return true; }
+  bool sta_set_rsn_key(bool group, unsigned key_index, const uint8_t *key, sta_rsn::Pairwise suite);
   /* 802.11w: management frame protection for the AP station, and the AP's
    * integrity group key (BIP-CMAC-128, key ID 4 or 5). */
   bool sta_set_mfp(bool on);
-  bool sta_set_igtk(unsigned key_id, const uint8_t key[16], uint64_t rsc);
+  bool sta_bip_gmac256() const { return true; }
+  bool sta_set_igtk(unsigned id, const uint8_t key[16], uint64_t rsc) {
+    return install_igtk(id, key, rsc, false);
+  }
+  bool sta_set_igtk256(unsigned id, const uint8_t key[32], uint64_t rsc) {
+    return install_igtk(id, key, rsc, true);
+  }
   /* Firmware rate control for the AP (itlwm's iwx_rs_init); afterwards
    * frames sent with TxRate::Auto use it. */
   bool sta_rate_control();
@@ -273,12 +284,18 @@ public:
    * Block Acks from the AP are unaffected (they open at association without
    * an error), so AP downloads keep their aggregation and only our upload
    * stays on single MPDUs. */
-  bool sta_tx_agg_capable() const { return _sta_aggq.count > 0 && !sta_tx_agg_disabled(); }
+  bool sta_tx_agg_capable() const {
+    return _sta_aggq.count > 0 && !sta_tx_agg_disabled() && _sta_ba_probe.state() != SoGfBaProbe::State::Singles;
+  }
   bool sta_tx_agg_setup();
   bool sta_tx_agg_enable(bool on);
   bool sta_tx_agg_flush();
   bool sta_fw_ba() const;
-  bool sta_tx_agg_ready() const { return _sta_agg_queue_enabled && !_sta_paused && (_sta_agg_active || sta_fw_ba()); }
+  bool sta_fw_ba_fallback(uint64_t now);
+  bool sta_tx_agg_ready() const {
+    return _sta_agg_queue_enabled && !_sta_paused && _sta_ba_probe.state() != SoGfBaProbe::State::Draining &&
+           (_sta_agg_active || sta_fw_ba());
+  }
   uint16_t sta_tx_agg_seq() const { return _sta_agg_seq; }
   unsigned sta_tx_agg_queued() const { return _sta_aggq.queued; }
   unsigned sta_tx_agg_cap() const {
@@ -544,6 +561,7 @@ private:
   bool _sta_agg_active = false;
   uint16_t _sta_agg_seq = 0;
   uint32_t _sta_agg_notifs = 0;
+  SoGfBaProbe _sta_ba_probe;
   bool _agg_queue_enabled = false;
   bool _agg_active = false;
   /* MLD listener: where the peer station is, and how its rate table (TLC) is
@@ -620,7 +638,8 @@ private:
   uint64_t _sta_tx_media_us = 0, _sta_tx_retries = 0, _sta_tx_rts_fail = 0, _sta_ring_full = 0;
   uint16_t _sta_aid = 0;
   uint8_t _sta_dtim = 1, _sta_ba_tids = 0, _sta_gtk_mask = 0, _sta_igtk_id = 0;
-  uint32_t _sta_ptk_flags = 0;
+  bool install_igtk(unsigned id, const uint8_t *key, uint64_t rsc, bool gmac256);
+  uint32_t _sta_igtk_flags = 0, _sta_ptk_flags = 0, _sta_gtk_flags[4] = {};
   uint8_t _sta_baid[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
   unsigned _sta_tx_acked = 0, _sta_tx_failed = 0, _sta_tx_fail_logged = 0, _sta_tx_submitted = 0;
   uint32_t _sta_tx_last_rate = 0;

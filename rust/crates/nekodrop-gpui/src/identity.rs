@@ -40,16 +40,16 @@ impl Ui {
                 {"id":"demo.race","name":"Race","version":"1.0.1","author":"nekodrop","source":"official","reviewed":true,"category":"tool","description":L::t("set.tab.race"),"permissions":[]}],
                 "themes":[{"id":"pixel-pop","name":"Pixel Pop","version":"3.0.0","author":"zheznanohana","source":"official"}]}));
         }
-        self.prefs.general.focus = Some(cx.focus_handle());
+        self.prefs.general.focus = Some(cx.focus_handle().tab_stop(true));
         if self.tab == 6 {
             self.fetch_cards()
         }
-        self.prefs.shop.source = Some(Edit::make(cx, String::new(), false));
+        self.prefs.shop.source = Some(Edit::named(cx, String::new(), false, L::t("store.source.title")));
         self.prefs.headers = Some([
-            Edit::make(cx, self.state.client_info.clone(), false),
-            Edit::make(cx, self.state.user_agent.clone(), false),
+            Edit::named(cx, self.state.client_info.clone(), false, "Client Info (X-MMe-Client-Info)".into()),
+            Edit::named(cx, self.state.user_agent.clone(), false, "User Agent".into()),
         ]);
-        self.prefs.app_password = Some(Edit::make(cx, String::new(), true));
+        self.prefs.app_password = Some(Edit::named(cx, String::new(), true, L::t("aid.plusContactKey")));
         self.read_existing(cx);
     }
     pub fn read_existing(&self, cx: &mut Context<Self>) {
@@ -473,7 +473,7 @@ impl Ui {
         }
         d.h(px(top + 12.))
     }
-    fn open_login(
+    pub(super) fn open_login(
         &self,
         mac: bool,
         app_password: bool,
@@ -488,6 +488,7 @@ impl Ui {
         let bounds = owner.bounds();
         let sz = size(px(420.), px(if mac { 410. } else { 336. }));
         let pos = Bounds::new(bounds.center() - point(sz.width / 2., sz.height / 2.), sz);
+        chrome::set_owner_enabled(handle, false);
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(pos)),
@@ -513,17 +514,16 @@ impl Ui {
                 };
                 win.set_window_title(&title);
                 cx.new(|cx| {
-                    let fields = [
-                        Edit::make(cx, String::new(), false),
-                        Edit::make(cx, String::new(), true),
-                        Edit::make(cx, String::new(), false),
-                    ];
+                    let labels = login_labels(mac);
+                    let fields: [_; 3] = std::array::from_fn(|i| {
+                        Edit::named(cx, String::new(), i == 1, labels[i].clone())
+                    });
                     fields[usize::from(app_password)]
                         .read(cx)
                         .focus
                         .as_ref()
                         .unwrap()
-                        .focus(win);
+                        .clone().focus(win,cx);
                     cx.on_release(move |s: &mut Login, cx| {
                         s.task.take();
                         chrome::set_owner_enabled(handle, true);
@@ -554,9 +554,9 @@ impl Ui {
                 })
             },
         );
-        if result.is_ok() {
-            chrome::set_owner_enabled(handle, false);
-        }
+        cx.spawn(async move |_, _| {
+            if result.await.is_err() { chrome::set_owner_enabled(handle, true); }
+        }).detach();
     }
 }
 fn date(epoch: i64) -> String {
@@ -624,7 +624,7 @@ impl Login {
                     Ok(v) if v["phase"] == "needs_2fa" => {
                         s.code = true;
                         s.status.clear();
-                        s.fields[2].read(cx).focus.as_ref().unwrap().focus(w)
+                        s.fields[2].read(cx).focus.as_ref().unwrap().clone().focus(w,cx)
                     }
                     Ok(v) => {
                         let _ = s.parent.update(cx, |ui, cx| {
@@ -711,8 +711,21 @@ impl Login {
         self.start(name, args, w, cx)
     }
 }
+fn login_labels(mac: bool) -> [String; 3] {
+        if mac {
+            [
+                L::t("aid.macFolder"),
+                L::t("aid.passphrase"),
+                L::t("aid.macContacts"),
+            ]
+        } else {
+            [L::t("aid.email"), L::t("aid.password"), L::t("aid.code")]
+        }
+}
+
 impl Render for Login {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::LABEL_INDEX.with(|n| n.set(0));
         let end = if self.mac { 354. } else { 280. };
         let title = if self.app_password {
             L::t("aid.plusContactAuth")
@@ -728,23 +741,32 @@ impl Render for Login {
         } else {
             L::t("aid.signInHint")
         };
+        // The app-password form has only one field, so its longer hint can
+        // use the extra space without moving the status area or footer.
+        let hint_h = if self.app_password {
+            forms::height(cx, &hint, 384.).clamp(48., 104.)
+        } else {
+            48.
+        };
         let mut d = div()
             .size_full()
-            .bg(material::background(w, cx))
+            .bg(material::dialog_background(w, cx))
             .font_family(ui_face())
             .relative()
             .child(at(0., 0., 378., 39.).window_control_area(WindowControlArea::Drag))
             .child(icon(22., 20., "\u{e77b}", 13., INK))
-            .child(strong(txt(38., 20., 337., title, 13., INK)))
+            .child(strong(txt(38., 20., 337., title.clone(), 13., INK)))
             .child(at(0., 39., 420., 1.).bg(rgb(EDGE)))
-            .child(click(
-                at(380., 0., 40., 39.).child(icon(18., 20., "\u{e8bb}", 10., SUB)),
+            .child(press(
+                caption_close(at(380., 0., 40., 39.), 18., 20., 10.),
                 1,
                 cx,
                 |_, w, _| w.remove_window(),
-            ))
+            ).aria_label(L::t("send.close")))
             .child(
-                at(18., 56., 384., 48.)
+                at(18., 56., 384., hint_h)
+                    .id("login-hint")
+                    .overflow_y_scroll()
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(rgb(SUB))
@@ -759,21 +781,13 @@ impl Render for Login {
                     .child(L::t("aid.codeHint")),
             );
         }
-        let labels: [String; 3] = if self.mac {
-            [
-                L::t("aid.macFolder"),
-                L::t("aid.passphrase"),
-                L::t("aid.macContacts"),
-            ]
-        } else {
-            [L::t("aid.email"), L::t("aid.password"), L::t("aid.code")]
-        };
+        let labels = login_labels(self.mac);
         for i in 0..3 {
             if (self.app_password && i != 1) || (!self.mac && ((i == 2) != self.code)) {
                 continue;
             }
             let y = if self.app_password {
-                116.
+                56. + hint_h + 12.
             } else if self.code {
                 152.
             } else {
@@ -810,6 +824,24 @@ impl Render for Login {
             }
         }
         let busy = self.task.is_some();
+        let cancel = L::t("set.cancel");
+        let primary = if self.app_password {
+            L::t("aid.refresh")
+        } else if self.mac {
+            L::t("aid.import")
+        } else if self.code {
+            L::t("aid.verify")
+        } else {
+            L::t("aid.signIn")
+        };
+        let cancel_w = (pages::measure_text(cx, &cancel, 12., FontWeight::NORMAL) + 18.)
+            .ceil().clamp(58., 96.);
+        // Leave room for the export link on the sign-in and verification screens.
+        let actions_left = if self.mac || self.app_password { 16. } else { 182. };
+        let primary_w = (pages::measure_text(cx, &primary, 12., FontWeight::SEMIBOLD) + 18.)
+            .ceil().clamp(56., 404. - actions_left - cancel_w - 8.);
+        let primary_x = 404. - primary_w;
+        let cancel_x = primary_x - 8. - cancel_w;
         if busy {
             d = d
                 .child(at(18., end - 56., 384., 4.).bg(rgb(EDGE)))
@@ -832,67 +864,34 @@ impl Render for Login {
                     .border_color(rgb(EDGE)),
             )
             .child(click(
-                button(282., end + 11., 58., 34., L::t("set.cancel"), false),
+                button(cancel_x, end + 11., cancel_w, 34., cancel, false),
                 2,
                 cx,
                 |_, w, _| w.remove_window(),
-            ))
+            ).aria_label(L::t("send.close")))
             .child(click(
-                button(
-                    348.,
-                    end + 11.,
-                    56.,
-                    34.,
-                    if self.app_password {
-                        L::t("aid.refresh")
-                    } else if self.mac {
-                        L::t("aid.import")
-                    } else if self.code {
-                        L::t("aid.verify")
-                    } else {
-                        L::t("aid.signIn")
-                    },
-                    true,
-                )
-                .when(busy, |s| s.opacity(0.5)),
+                button(primary_x, end + 11., primary_w, 34., primary, true)
+                    .when(busy, |s| s.opacity(0.5)),
                 3,
                 cx,
                 |s, w, cx| s.submit(w, cx),
             ));
         if !self.mac && !self.app_password && !busy {
             d = d.child(click(
-                txt(26., end + 28., 148., L::t("aid.exportLog"), 12., SUB),
+                txt(26., end + 28., cancel_x - 26. - 8., L::t("aid.exportLog"), 12., SUB),
                 4,
                 cx,
                 |s, w, cx| s.start("appleid_export_log", Value::Null, w, cx),
             ))
         }
         let _ = w;
-        d.id("login")
+        d.id("login").role(Role::Dialog).aria_label(title)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 match e.keystroke.key.as_str() {
-                    "enter" => s.submit(w, cx),
+                    "enter" if s.fields.iter().any(|f|f.read(cx).focus.as_ref().is_some_and(|h|h.is_focused(w))) => s.submit(w, cx),
                     "escape" => w.remove_window(),
-                    "tab" => {
-                        let n = if s.mac { 3 } else { 2 };
-                        let i = s
-                            .fields
-                            .iter()
-                            .position(|f| f.read(cx).focus.as_ref().unwrap().is_focused(w))
-                            .unwrap_or_default();
-                        let next = if s.app_password {
-                            1
-                        } else if s.code {
-                            2
-                        } else {
-                            (i + if e.keystroke.modifiers.shift {
-                                n - 1
-                            } else {
-                                1
-                            }) % n
-                        };
-                        s.fields[next].read(cx).focus.as_ref().unwrap().focus(w);
-                    }
+                    "tab" if e.keystroke.modifiers.shift => w.focus_prev(cx),
+                    "tab" => w.focus_next(cx),
                     _ => return,
                 }
                 cx.stop_propagation()

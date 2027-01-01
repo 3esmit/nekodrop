@@ -5,9 +5,11 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+nekodrop-api = { path = "../nekodrop-api" }
 nekodrop-mcp = { path = "../nekodrop-mcp" }
 raw-window-handle = "0.6"
-gpui = {version = "0.2.2", default-features = false}
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
 nekodrop-core.workspace = true
 nekodrop-appleid-tpm = { path = "../nekodrop-appleid-tpm" }
 zeroize = "1"
@@ -26,7 +28,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 nekodrop-contracts.workspace = true
 nekodrop-transfer.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Services", "Win32_System_Power", "Win32_UI_Accessibility", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_System_Services", "Win32_System_Power", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 base64.workspace = true
 zip.workspace = true
 tempfile.workspace = true
@@ -35,6 +37,7 @@ tempfile.workspace = true
 tauri-winres = "0.3.7"
 
 [dev-dependencies]
+nekodrop-sdk = { path = "../nekodrop-sdk" }
 nekodrop-localsend = {path="../nekodrop-localsend"}
 
 [target.'cfg(windows)'.dependencies.windows]

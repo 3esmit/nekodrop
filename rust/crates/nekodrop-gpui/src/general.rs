@@ -9,6 +9,7 @@ pub struct General {
     pub targets: targets::Targets,
     pub focus: Option<FocusHandle>,
     startup: Option<bool>,
+    quit_on_home_close: Option<bool>,
     hotkey: Option<bool>,
     keys: Option<String>,
     pub recording: bool,
@@ -16,6 +17,11 @@ pub struct General {
     pub radius: Option<Option<u8>>,
     pub dragging_radius: Option<f32>,
     pub ui_font: Option<String>,
+    pub font_search: Option<Entity<input::Edit>>,
+    pub font_scroll: UniformListScrollHandle,
+    pub scanning_fonts: bool,
+    font_query: String,
+    pub font_rows: std::rc::Rc<Vec<(String, String)>>,
 }
 
 fn combo(key: &str, m: Modifiers) -> Option<String> {
@@ -61,6 +67,9 @@ impl General {
         if let Some(v) = self.startup.filter(|v| *v != s.startup) {
             p["StartWithWindows"] = json!(v);
         }
+        if let Some(v) = self.quit_on_home_close.filter(|v| *v != s.quit_on_home_close) {
+            p["QuitOnHomeClose"] = json!(v);
+        }
         if let Some(v) = self.hotkey.filter(|v| *v != s.global_hotkey) {
             p["Hotkey"] = json!(v);
         }
@@ -98,7 +107,7 @@ impl Ui {
         )
     }
     fn update_radius(&mut self, x: f32, origin: f32, cx: &mut Context<Self>) {
-        let value = ((x - origin) / 8.).round().clamp(0., 20.) as u8;
+        let value = (logical_x(x - origin, 160.) / 8.).round().clamp(0., 20.) as u8;
         self.prefs.general.radius = Some(Some(value));
         cx.notify();
     }
@@ -158,6 +167,7 @@ impl Ui {
                 .child(self.field(32., 44. + h, 488., 32., pages::field_hint("set.name"), cx)),
         );
         root = name.place(root, &mut top);
+        root = self.connection_card(cx).place(root, &mut top);
 
         let mut files = Group::new();
         let change = L::t("main.change");
@@ -200,7 +210,7 @@ impl Ui {
                 )),
         );
         let y = files.row(cx, L::t("set.sortReceivedFiles"), String::new(), 40., false);
-        files.child(click(
+        files.child(accessibility::toggle(click(
             pages::toggle(482., y - 10., self.sort, self.still),
             50,
             cx,
@@ -208,7 +218,7 @@ impl Ui {
                 s.sort = !s.sort;
                 s.language_open = None;
             },
-        ));
+        ), L::t("set.sortReceivedFiles"), self.sort));
         let mut sort_anchor = 0.;
         if self.sort {
             let cy = files.row(
@@ -235,7 +245,55 @@ impl Ui {
                 if self.language_open == Some(2) { TINT } else { skin::DIALOG })
                 .child(txt(12., 16., 226., fonts::label(saved), 12., INK))
                 .child(icon(248., 16., "\u{e70d}", 9., SUB)),
-            94518, cx, |s, _, _| s.language_open = Some(2),
+            94518, cx, |s, win, cx| {
+                let search = input::Edit::named(cx, String::new(), false, L::t("set.searchFonts"));
+                search.update(cx, |e, cx| {
+                    e.hint = Some(pages::field_hint("set.searchFonts"));
+                    e.search_header = true;
+                    if let Some(focus) = &e.focus { win.focus(focus, cx); }
+                    e.limit = Some(128);
+                });
+                cx.observe(&search, |s, field, cx| {
+                    let prefs = &mut s.prefs.general;
+                    if prefs.font_search.as_ref() != Some(&field) || prefs.scanning_fonts { return; }
+                    // Focus and caret changes also notify. Keep the user's
+                    // scroll position unless the filter actually changed.
+                    let query = field.read(cx).text.trim().to_lowercase();
+                    if prefs.font_query == query { return; }
+                    prefs.font_rows = std::rc::Rc::new(fonts::choices(&query));
+                    prefs.font_query = query;
+                    prefs.font_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }).detach();
+                let prefs = &mut s.prefs.general;
+                prefs.font_scroll = UniformListScrollHandle::default();
+                prefs.font_search = Some(search.clone());
+                prefs.font_rows = Default::default();
+                prefs.scanning_fonts = true;
+                s.language_open = Some(2);
+                let scan = cx.background_executor().spawn(async { fonts::scan() });
+                cx.spawn(async move |weak, cx| {
+                    let catalog = scan.await;
+                    let _ = weak.update(cx, |s, cx| {
+                        let prefs = &mut s.prefs.general;
+                        if s.language_open != Some(2) || prefs.font_search.as_ref() != Some(&search) {
+                            return;
+                        }
+                        fonts::refresh(catalog);
+                        prefs.scanning_fonts = false;
+                        if fonts::activate(&s.state.ui_font) { cx.refresh_windows(); }
+                        let current = prefs.ui_font.as_ref().unwrap_or(&s.state.ui_font);
+                        prefs.font_query = search.read(cx).text.trim().to_lowercase();
+                        prefs.font_rows = std::rc::Rc::new(fonts::choices(&prefs.font_query));
+                        if prefs.font_query.is_empty()
+                            && let Some(i) = prefs.font_rows.iter().position(|(name,_)| name == current)
+                        {
+                            prefs.font_scroll.scroll_to_item(i, ScrollStrategy::Center);
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            },
         ));
         if !self.state.themes.is_empty() {
             let (control, h) = self.theme_controls(cx);
@@ -406,12 +464,12 @@ impl Ui {
                 40.,
                 false,
             );
-            finder.child(click(
+            finder.child(accessibility::toggle(click(
                 pages::toggle(482., mid - 10., self.finder_look, self.still),
                 87,
                 cx,
                 |s, _, _| s.finder_look = !s.finder_look,
-            ));
+            ), L::t("set.finderLook"), self.finder_look));
             root = finder.place(root, &mut top);
         }
         (self.target_card(root, top, cx), [lang_anchor, sort_anchor, font_anchor])
@@ -439,25 +497,34 @@ impl Ui {
         let custom = current != DEFAULT_HOTKEY;
         let mut group = forms::Group::new();
         let y = group.row(cx, L::t("set.startup"), String::new(), 40., false);
-        group.child(click(
+        group.child(accessibility::toggle(click(
             pages::toggle(482., y - 10., startup, self.still),
             89600,
             cx,
             move |s, _, _| s.prefs.general.startup = Some(!startup),
-        ));
+        ), L::t("set.startup"), startup));
+        let quit = g.quit_on_home_close.unwrap_or(self.state.quit_on_home_close);
+        let label = L::t("set.quitOnHomeClose");
+        let y = group.row(cx, label.clone(), L::t("set.quitOnHomeCloseHint"), 40., false);
+        group.child(accessibility::toggle(click(
+            pages::toggle(482., y - 10., quit, self.still),
+            89605,
+            cx,
+            move |s, _, _| s.prefs.general.quit_on_home_close = Some(!quit),
+        ), label, quit));
         let y = group.row(cx, L::t("set.hotkey"), hint, 40., false);
-        group.child(click(
+        group.child(accessibility::toggle(click(
             pages::toggle(482., y - 10., hotkey, self.still),
             89601,
             cx,
-            move |s, w, _| {
+            move |s, w, cx| {
                 s.prefs.general.hotkey = Some(!hotkey);
                 if hotkey {
                     s.prefs.general.recording = false;
-                    w.blur();
+                    w.blur(cx);
                 }
             },
-        ));
+        ), L::t("set.hotkey"), hotkey));
         if let Some(focus) = g.focus.as_ref().filter(|_| hotkey) {
             let y = group.height;
             group.height += 44.;
@@ -470,7 +537,7 @@ impl Ui {
                 .on_mouse_down_out(cx.listener(|s, _, w, cx| {
                     if s.prefs.general.recording {
                         s.prefs.general.recording = false;
-                        w.blur();
+                        w.blur(cx);
                         cx.notify();
                     }
                 }))
@@ -485,7 +552,7 @@ impl Ui {
                         // Esc cancels and keeps the previous draft value: only an
                         // accepted chord writes `keys`.
                         g.recording = false;
-                        w.blur();
+                        w.blur(cx);
                         cx.notify();
                         return;
                     }
@@ -494,12 +561,12 @@ impl Ui {
                     };
                     g.keys = Some(v);
                     g.recording = false;
-                    w.blur();
+                    w.blur(cx);
                     cx.notify();
                 }));
-            group.child(click(recorder, 89603, cx, move |s, w, _| {
+            group.child(click(recorder, 89603, cx, move |s, w, cx| {
                 s.prefs.general.recording = true;
-                w.focus(&handle);
+                w.focus(&handle,cx);
             }));
             group.child(click(
                 panel(256., y, 64., 28., skin::button_radius(), skin::DIALOG)
@@ -514,9 +581,9 @@ impl Ui {
                     )),
                 89604,
                 cx,
-                move |s, w, _| {
+                move |s, w, cx| {
                     s.prefs.general.recording = true;
-                    w.focus(&edit_handle);
+                    w.focus(&edit_handle,cx);
                 },
             ));
             if custom {
@@ -531,11 +598,11 @@ impl Ui {
                     )),
                     89602,
                     cx,
-                    |s, w, _| {
+                    |s, w, cx| {
                         let g = &mut s.prefs.general;
                         g.recording = false;
                         g.keys = Some(DEFAULT_HOTKEY.into());
-                        w.blur()
+                        w.blur(cx)
                     },
                 ));
             }
@@ -576,7 +643,8 @@ mod tests {
         assert_eq!(patch, json!({}));
         g.hotkey = Some(true);
         g.startup = Some(true);
+        g.quit_on_home_close = Some(true);
         g.patch(&state, &mut patch);
-        assert_eq!(patch, json!({"Hotkey":true,"StartWithWindows":true}));
+        assert_eq!(patch, json!({"Hotkey":true,"StartWithWindows":true,"QuitOnHomeClose":true}));
     }
 }

@@ -662,7 +662,7 @@ impl ReceivedText {
     }
 }
 
-fn decode_text_with_bom(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_text_with_bom(bytes: &[u8]) -> Option<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return std::str::from_utf8(rest).ok().map(str::to_string);
     }
@@ -902,6 +902,7 @@ impl SendRules {
             "same_name" => "send.sameNameShort",
             "unreadable" => "send.unreadableShort",
             "receiver_changed" | "gone" => "send.reselect",
+            "upload_refused" => "send.notDelivered",
             "unconfirmed" => "send.unconfirmed",
             "mta_v1_receive_only" => "dev.mtaV1",
             "mtav1_concurrent" => "mtav1.concurrentHint",

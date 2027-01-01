@@ -18,6 +18,23 @@ use std::{
 /// multicast routes and break Bonjour/mDNSResponder; AirDrop binds awdl0 explicitly.
 const AWDL_METRIC: u32 = 9999;
 
+fn probe_off_bus(cmd: std::process::Command) -> Result<bool> {
+    let output = storage::run_output(cmd, 8)
+        .map_err(|error| format!("radio recovery probe failed: {error}"))?;
+    let diagnostics = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    // mtkradio prints this to stderr and exits 1 when it confirms the card is off-bus.
+    if diagnostics.contains("the card stopped answering on PCIe") {
+        Ok(true)
+    } else if output.status.success()
+        && diagnostics.contains("PROBE RECOVERY OK! MTK cleanup verified.") {
+        Ok(false)
+    } else if output.status.success() {
+        Err(format!("radio recovery probe did not verify cleanup: {}", diagnostics.trim()))
+    } else {
+        Err(format!("radio recovery probe failed: {}: {}", output.status, diagnostics.trim()))
+    }
+}
+
 fn awdl_metric_args(family: &str, name: &str) -> [String; 6] {
     [
         "interface".into(),
@@ -62,11 +79,17 @@ pub struct WindowsHardwareBackend {
     scanning: Arc<AtomicBool>,
     awdl_gen: Arc<AtomicU64>,
     initialized: AtomicBool,
+    suspend_retained: AtomicBool,
 }
 fn block<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Handle::current().block_on(f)
 }
 impl WindowsHardwareBackend {
+    fn radio_stopped(children: &Children) -> bool {
+        children.radio.as_ref().is_none_or(|radio| {
+            matches!(block(radio.try_exit_status()), Ok(Some(_)))
+        })
+    }
     pub fn new(data: PathBuf, plugins: Vec<AdapterProfile>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(4096);
         Self {
@@ -84,6 +107,7 @@ impl WindowsHardwareBackend {
             scanning: Default::default(),
             awdl_gen: Default::default(),
             initialized: AtomicBool::new(false),
+            suspend_retained: AtomicBool::new(false),
         }
     }
     fn spawn(
@@ -158,17 +182,19 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn repair_awdl_ipv6(&self) -> crate::awdl_ipv6::Ipv6 {
         crate::awdl_ipv6::repair()
     }
-    fn still_off_bus(&self, c: &CardInfo) -> bool {
+    fn still_off_bus(&self, c: &CardInfo) -> Result<bool> {
         if c.profile.chip != crate::card_catalog::ChipKind::Mt792x {
-            return true;
+            return Err("this radio has no supported recovery probe".into());
         }
         let mut cmd = std::process::Command::new(
             self.root
                 .join("radio")
                 .join(radio_backends::chip_exe_name(c.profile.chip)),
         );
-        cmd.arg("--probe");
-        storage::run(cmd, 8).map_or(true, |s| s.contains("the card stopped answering on PCIe"))
+        // --probe keeps older binaries from entering normal bring-up if they do
+        // not know --verify-cleanup; the success marker above then fails closed.
+        cmd.args(["--probe", "--verify-cleanup"]);
+        probe_off_bus(cmd)
     }
     fn initialize(&self) -> Result<()> {
         storage::secure_dir(&self.data).map_err(|e| e.to_string())?;
@@ -179,9 +205,9 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn known(&self) -> KnownNetworks {
         KnownNetworks::load(&self.data, dpapi)
     }
-    fn persist(&self, c: &ServiceConfig) {
+    fn persist(&self, c: &ServiceConfig) -> Result<()> {
         if !self.initialized.load(Ordering::Acquire) {
-            return;
+            return Err("service settings storage is not initialized".into());
         }
         // Keep the Windows service's PascalCase property names, including the OnDemand acronym.
         fn upper(v: &mut Value) {
@@ -205,12 +231,11 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         upper(&mut v);
         v["Mode"] = json!(format!("{:?}", c.mode));
-        if let Err(e) = storage::atomic(
+        let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+        storage::atomic(
             &self.data.join("service.json"),
-            &serde_json::to_vec_pretty(&v).unwrap(),
-        ) {
-            tracing::warn!("save settings: {e}")
-        }
+            &bytes,
+        ).map_err(|e| e.to_string())
     }
     fn find(&self, id: Option<&str>) -> Option<CardInfo> {
         card::find_with_plugins(id, &self.plugins)
@@ -347,7 +372,21 @@ impl HardwareBackend for WindowsHardwareBackend {
         wlan_wake::sync(&self.data, &c.instance_id, &wlan_wake::Cim, cancel)
     }
     fn tap(&self) -> Option<Adapter> {
-        tap_net::station_tap_find(None)
+        // Right after boot the service can be ahead of Windows listing the adapter (#789).
+        let booting = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } < 300_000;
+        for attempt in 0..if booting { 20 } else { 1 } {
+            if let Some(a) = tap_net::station_tap_find(None) {
+                if attempt > 0 {
+                    tracing::info!("the TAP adapter appeared after {} ms", attempt * 500);
+                }
+                return Some(a);
+            }
+            if booting {
+                std::thread::sleep(Duration::from_millis(500))
+            }
+        }
+        tracing::warn!("no usable TAP adapter; {}", tap_net::station_tap_missing());
+        None
     }
     fn station(
         &self,
@@ -385,6 +424,9 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn has_gateway(&self, id: Uuid) -> bool {
         tap_net::station_tap_has_ipv4_gateway(id)
     }
+    fn captive_portal(&self, id: Uuid) -> bool {
+        crate::network_category::captive_portal(id)
+    }
     fn ping(&self, id: Uuid) -> Gateway {
         let Some((src, dst)) = tap_net::station_tap_find(Some(id)).and_then(|a| a.pair()) else {
             return Gateway::Missing;
@@ -408,7 +450,11 @@ impl HardwareBackend for WindowsHardwareBackend {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.join("radio").join(l.exe_name));
         self.scanning.store(false, Ordering::Release);
-        self.children.lock().unwrap_or_else(|e| e.into_inner()).radio = Some(self.spawn(&exe, l.args, g, true)?);
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspend_retained.load(Ordering::Acquire) {
+            return Err("radio start was cancelled for suspend".into());
+        }
+        children.radio = Some(self.spawn(&exe, l.args, g, true)?);
         Ok(())
     }
     fn ensure_firmware(&self, c: &CardInfo) -> Result<()> {
@@ -521,6 +567,13 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn stop(&self, t: ChipTraits, only: bool) -> bool {
         self.awdl_gen.fetch_add(1, Ordering::AcqRel);
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspend_retained.load(Ordering::Acquire) {
+            // Retention protects a live DMA allocation. A dead or absent process
+            // cannot be killed; ordinary stop still reports a failed exit and
+            // drains its diagnostics without clearing the card recovery hold.
+            if !Self::radio_stopped(&children) { return false; }
+            self.suspend_retained.store(false, Ordering::Release);
+        }
         let awdl = children.awdl.take();
         let radio = if only { None } else { children.radio.take() };
         drop(children);
@@ -551,7 +604,49 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         ok
     }
+    fn suspend(&self, _: ChipTraits, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut children = match self.children.try_lock() {
+            Ok(children) => children,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.retain_radio();
+                return false;
+            }
+        };
+        if self.suspend_retained.load(Ordering::Acquire) && !Self::radio_stopped(&children) {
+            return false;
+        }
+        self.suspend_retained.store(true, Ordering::Release);
+        let clean = children.radio.as_ref().is_none_or(|radio| {
+            block(radio.suspend(deadline.saturating_duration_since(Instant::now())))
+        });
+        if clean {
+            self.suspend_retained.store(false, Ordering::Release);
+            children.radio.take();
+            self.awdl_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(awdl) = children.awdl.as_ref() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let stopped = block(async {
+                    tokio::time::timeout(remaining,
+                        awdl.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO)).await
+                }).is_ok();
+                // DMA is already clean. Keep an unfinished pipe client for the
+                // serialized resume/stop rather than exceeding the callback budget.
+                if stopped { children.awdl.take(); }
+            }
+            self.cleanup();
+        }
+        else if Self::radio_stopped(&children) {
+            self.suspend_retained.store(false, Ordering::Release);
+        }
+        clean
+    }
+    fn retain_radio(&self) {
+        self.suspend_retained.store(true, Ordering::Release);
+    }
     fn command(&self, line: &str) {
+        if self.suspend_retained.load(Ordering::Acquire) { return; }
         if let Some(r) = &self.children.lock().unwrap_or_else(|e| e.into_inner()).radio {
             let _ = block(async {
                 tokio::time::timeout(Duration::from_secs(2), r.send_stdin_line(line)).await
@@ -564,6 +659,13 @@ impl HardwareBackend for WindowsHardwareBackend {
         child
             .as_ref()
             .is_some_and(|p| matches!(block(p.try_exit_status()), Ok(None)))
+    }
+    fn radio_present(&self) -> Option<bool> {
+        match self.children.try_lock() {
+            Ok(children) => Some(children.radio.is_some()),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().radio.is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
     fn output(&self) -> Vec<Output> {
         self.receiver
@@ -578,6 +680,165 @@ impl HardwareBackend for WindowsHardwareBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn absent_radio_releases_retention_before_a_new_suspend_cycle() {
+        tokio::task::spawn_blocking(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = WindowsHardwareBackend::new(dir.path().to_owned(), Vec::new());
+            let traits = chip_traits(crate::card_catalog::ChipKind::Mt792x);
+            backend.retain_radio();
+            assert!(backend.stop(traits, false));
+            assert!(!backend.suspend_retained.load(Ordering::Acquire));
+            backend.retain_radio();
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
+            assert!(!backend.suspend_retained.load(Ordering::Acquire));
+            let script = dir.path().join("clean-radio.cmd");
+            fs::write(&script, "@echo off\r\nset /p command=\r\nexit /b 0\r\n").unwrap();
+            let profile = builtin_profiles().into_iter()
+                .find(|p| p.chip == crate::card_catalog::ChipKind::Mt792x).unwrap();
+            let mut launch = radio_backends::build_radio_launch(&RadioStart::new(profile, 6));
+            launch.exe_path = Some(r"C:\Windows\System32\cmd.exe".into());
+            launch.args = vec!["/d".into(), "/c".into(), script.to_str().unwrap().into()];
+            backend.retain_radio();
+            assert!(backend.radio(launch.clone(), 1).is_err(), "suspend cancels a late process spawn");
+            assert!(backend.stop(traits, false));
+            backend.radio(launch, 1).unwrap();
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
+            assert!(!backend.suspend_retained.load(Ordering::Acquire));
+        }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_exit_releases_retention_but_keeps_its_fault_diagnostics() {
+        tokio::task::spawn_blocking(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = WindowsHardwareBackend::new(dir.path().to_owned(), Vec::new());
+            let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+            let traits = chip_traits(crate::card_catalog::ChipKind::Mt792x);
+            for suspend in [false, true] {
+                let child = backend.spawn(cmd,
+                    vec!["/d".into(), "/c".into(), "echo shutdown: DMA stop could not be verified 1>&2 & exit /b 7".into()],
+                    7, true).unwrap();
+                assert!(!block(child.wait()).unwrap().success());
+                backend.children.lock().unwrap().radio = Some(child);
+                backend.retain_radio();
+                assert!(!if suspend { backend.suspend(traits, SUSPEND_BUDGET) } else { backend.stop(traits, false) });
+                assert!(!backend.suspend_retained.load(Ordering::Acquire));
+                assert!(backend.output().iter().any(|line| line.generation == 7
+                    && line.line.contains("DMA stop could not be verified")));
+                // A dead process cannot indefinitely veto future stop/return;
+                // the supervisor's separate persisted cleanup hold still applies.
+                assert_eq!(backend.stop(traits, false), !suspend);
+                assert!(backend.stop(traits, false));
+            }
+        }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_suspend_retains_radio_and_awdl_across_both_stop_paths() {
+        tokio::task::spawn_blocking(|| {
+            let backend = WindowsHardwareBackend::new(std::env::temp_dir(), Vec::new());
+            let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+            {
+                let mut children = backend.children.lock().unwrap();
+                children.radio = Some(DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap());
+                children.awdl = Some(DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap());
+            }
+            let traits = chip_traits(crate::card_catalog::ChipKind::Mt792x);
+            assert!(!backend.suspend(traits, SUSPEND_BUDGET));
+            assert!(!backend.stop(traits, false));
+            assert!(!backend.stop(traits, true));
+            assert!(backend.alive(true) && backend.alive(false));
+            // Explicit teardown of our dummy children, never a real radio.
+            let mut children = backend.children.lock().unwrap();
+            for child in [children.radio.take(), children.awdl.take()].into_iter().flatten() {
+                let _ = block(child.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO));
+            }
+        }).await.unwrap();
+    }
+
+    fn probe_command(script: &str) -> std::process::Command {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        cmd
+    }
+
+    #[test]
+    fn nonzero_probe_preserves_off_bus_stderr() {
+        let cmd = probe_command("[Console]::Error.WriteLine('PROBE FAILED: the card stopped answering on PCIe (every register reads 0xffffffff)'); exit 1");
+        assert_eq!(probe_off_bus(cmd), Ok(true));
+    }
+
+    #[test]
+    fn failed_probe_preserves_the_regproxy_error() {
+        let cmd = probe_command("[Console]::Error.WriteLine('PROBE FAILED: regproxy unavailable'); exit 1");
+        let error = probe_off_bus(cmd).unwrap_err();
+        assert!(error.contains("regproxy unavailable"), "probe diagnostic lost: {error}");
+    }
+
+    #[test]
+    fn successful_probe_is_healthy_with_stderr_output() {
+        let cmd = probe_command("[Console]::Error.WriteLine('PROBE RECOVERY OK! MTK cleanup verified.'); exit 0");
+        assert_eq!(probe_off_bus(cmd), Ok(false));
+    }
+
+    #[test]
+    fn successful_legacy_probe_does_not_verify_cleanup() {
+        let cmd = probe_command("[Console]::Error.WriteLine('PROBE OK! MTK chip ready for bring-up.'); exit 0");
+        assert!(probe_off_bus(cmd).is_err(), "register access alone must not release the recovery hold");
+    }
+
+    #[test]
+    fn failed_cleanup_probe_cannot_release_hold_with_a_success_marker() {
+        let cmd = probe_command("[Console]::Error.WriteLine('PROBE RECOVERY OK! MTK cleanup verified.'); exit 1");
+        assert!(probe_off_bus(cmd).is_err());
+    }
+
+    #[test]
+    fn captured_probe_keeps_a_bounded_timeout() {
+        let cmd = probe_command("Start-Sleep -Seconds 5");
+        let error = storage::run_output(cmd, 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn legacy_command_runner_preserves_stdout_and_exit_errors() {
+        let cmd = probe_command("[Console]::Out.Write('result'); [Console]::Error.Write('diagnostic'); exit 0");
+        assert_eq!(storage::run(cmd, 8).unwrap(), "result");
+        let cmd = probe_command("[Console]::Error.Write('diagnostic'); exit 1");
+        let error = storage::run(cmd, 8).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.to_string().contains("exit code: 1"));
+    }
+
+    #[test]
+    fn missing_recovery_probe_returns_an_error_without_touching_hardware() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut hw = WindowsHardwareBackend::new(temp.path().to_owned(), vec![]);
+        hw.root = temp.path().to_owned();
+        let profile = builtin_profiles().into_iter()
+            .find(|p| p.chip == crate::card_catalog::ChipKind::Mt792x).unwrap();
+        let card = CardInfo {
+            instance_id: "PCI\\mock".into(),
+            hardware_id: profile.hardware_id(),
+            service: profile.proxy_service.clone(),
+            inf_path: "proxy.inf".into(),
+            provider: profile.proxy_provider.clone(),
+            profile,
+            problem: 0,
+            network_interface_id: None,
+            started: true,
+        };
+        let error = hw.still_off_bus(&card).unwrap_err();
+        assert!(error.contains("radio recovery probe failed"));
+    }
 
     #[test]
     fn awdl_metric_args_format_ipv4_and_ipv6() {

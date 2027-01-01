@@ -52,8 +52,10 @@ public sealed class IwxChip : IChipModule
         var options = RadioOptions.None;
         if (caps.SupportsConcurrentWifi)
             options |= RadioOptions.FastUnlock | RadioOptions.CoexPlan | RadioOptions.DataPlaneAccel | RadioOptions.StationWifi6;
-        if (caps.SupportsAggregate && !CardCatalog.IsBe211(profile) && !CardCatalog.IsBe200(profile) &&
-            !CardCatalog.IsBe201(profile))
+        // Panther Lake Sc/GF AX211 (8086:E440 / 00948086) receives 0 unicast RX data
+        // when HE80 / 8 KiB DMA buffers are enabled (#831).
+        if (caps.SupportsAggregate && !CardCatalog.IsBe211(profile) && profile != CardCatalog.Ax211Sc &&
+            !CardCatalog.IsBe200(profile) && !CardCatalog.IsBe201(profile))
             options |= RadioOptions.HighThroughput;
         return options;
     }
@@ -69,7 +71,7 @@ public sealed class IwxChip : IChipModule
         s.Profile.RadioFamily is { Length: > 0 } family ? ["--family", family] : [];
 }
 
-/// <summary>Intel 9000-series (Wireless-AC 9560, 8086:A370, iwmradio/): on-demand monitor/inject, takes --country when known.</summary>
+/// <summary>Intel 9000-series (Wireless-AC 9560, 8086:A370, iwmradio/): monitor/inject beside a same-channel station, takes --country when known.</summary>
 public sealed class IwmChip : IChipModule
 {
     public ChipKind Kind => ChipKind.Iwm;
@@ -77,5 +79,6 @@ public sealed class IwmChip : IChipModule
     public string ExeName => "nekodrop-radio-iwm.exe";
     public ChipTraits Traits { get; } = new() { Stop = RadioStop.QuitCheckExit };
     public RadioOptions Supported(AdapterProfile profile) => RadioOptions.None;
-    public IEnumerable<string> ChipArgs(RadioStart s) => s.FirmwareCountry is { } c ? ["--country", c] : [];
+    public IEnumerable<string> ChipArgs(RadioStart s) =>
+        [.. s.FirmwareCountry is { } c ? new[] { "--country", c } : [], .. s.StaConf is { } sta ? new[] { "--sta-config", sta } : []];
 }

@@ -31,6 +31,7 @@ on:
       - 'iwmradio/**'
       - 'rtw89radio/**'
       - 'qcaradio/**'
+      - 'aicradio/**'
       - 'scripts/**'
   workflow_call:
     outputs:
@@ -195,6 +196,26 @@ jobs:
           path: rust/target/release/nekodrop-gpui.exe
           retention-days: 3
           if-no-files-found: error
+      - name: Windows accessibility smoke test
+        shell: pwsh
+        run: |
+          foreach ($mode in 'offer','keyboard','settings','wifi') {
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ./scripts/test-windows-accessibility.ps1 -Exe ./rust/target/release/nekodrop-gpui.exe -Mode $mode
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Render the GPUI font picker, Arabic RTL views and first transfer prompt
+        shell: pwsh
+        run: |
+          foreach ($mode in 'fonts','fonts-dark','arabic-home','arabic-settings','arabic-wifi','star-light','star-dark','star-ar') {
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ./scripts/test-windows-accessibility.ps1 -Exe ./rust/target/release/nekodrop-gpui.exe -Mode $mode -CaptureDir build/font-picker
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: font-picker
+          path: build/font-picker
+          retention-days: 3
+          if-no-files-found: error
       - name: Client self-tests and offline snapshots
         shell: pwsh
         run: |
@@ -310,6 +331,17 @@ jobs:
       - name: Build WCN7850 radio and self-test
         shell: pwsh
         run: .\scripts\build-radio-qca.ps1
+  aic:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch AIC8800DC firmware
+        shell: pwsh
+        run: .\scripts\fetch-deps.ps1 -AicOnly
+      - name: Build AIC8800DC radio and self-test
+        shell: pwsh
+        run: .\scripts\build-radio-aic.ps1
   # RTL8832CU USB radio + WinUSB driver package. The winawdl/devourer sources
   # are fetched (not in this repo), so this job runs the full fetch-deps.ps1.
   rtl-usb:

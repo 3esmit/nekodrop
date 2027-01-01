@@ -1,6 +1,6 @@
 # AI 助手 · MCP
 
-[v3.5.0 Stable](https://github.com/zheznanohana/nekodrop/releases/tag/v3.5.0)
+[v3.8.0 Preview](https://github.com/zheznanohana/nekodrop/releases/tag/v3.8.0)
 
 简体中文 · [English](MCP-en)
 
@@ -23,6 +23,22 @@ args = ["--stdio"]
 ```
 
 首次启动默认开启只读服务，手动关闭后下次启动仍保持关闭。打开 **允许写入**，可选 30 分钟、1 小时、本次运行或永久。永久授权随下次启动生效，关掉写入或服务可撤销。**允许性能调优**每次单独开启。页面显示本次调用与修改次数。重新运行安装程序并取消勾选 AI 助手可以移除组件。
+
+## 键盘、读屏和语音操作
+
+不开启 MCP 也可以用键盘。按 Tab / Shift+Tab 前后移动，侧栏用方向键移动，Enter 或空格激活。Esc 收起菜单或返回主页。收到请求先听发送者和文件信息，焦点默认落到「拒绝」；移到「接受」再确认。
+
+可以让助手“列出附近的手机，告诉我每台用的协议”“把剪贴板发给刚才那台手机”“查昨天收到的照片并打开所在文件夹”。第一次连接先调用 `overview`。
+
+- `devices_list` 返回设备、分组、进度和接收请求；`send_files`、`send_text`、`send_link`、`send_clipboard` 选择具体设备发送，`receive_answer` 只处理本次请求。发送文件夹时，请先打包成 ZIP 文件。用 `transfer_cancel` 取消发送，`transfer_retry` 重新选择设备。
+- `group_create` 将同一台设备的不同协议入口归组；发送仍需指定具体入口。`stage_files` 只在主页添加文件。使用 `wifi_list`、`wifi_saved` 查看和连接已保存网络。
+- 安装竞速插件后，`race_status` 查看可用协议，`race_protocol` 选择协议，`race_action` 生成文件或选择方向。`race_result` 按本轮 ID 提交成绩，配置分享在插件里单独选择。
+- `history_query` 用于匿名排查。需要名称和路径时改用 `history_list`，然后用 `history_item` 定位、复制或移除一条记录。移除记录不会删除文件。
+- `preferences_get` 列出可调项目、当前值和默认值，`preference_set`、`preference_reset` 逐项修改。网卡选项先用 `adapter_options` 查询，修改另需开启性能调优。
+- `store_list` 和 `plugins_list` 查看商店和本机插件。使用 `plugin_page` 读取当前页版本，再用 `plugin_control` 执行该页操作。刷新后重新读取。
+- `account_login` 打开本机登录流程。密码和验证码只在 nekodrop 界面填写。使用 `update_status` 核对更新版本。
+
+从 3.8.2 起，MCP 按开关直接执行，不再逐次弹窗。只读时可用 `overview` 查看设备数量。打开「允许写入」后，本机 AI 客户端可读取设备名称、剪贴板和历史路径，收发文件并修改设置。授权到期或关闭后恢复只读。性能调优仍需单独开启。返回 `requested` 代表已提交操作，发送后请查询设备进度和历史记录确认结果。
 
 ## 排查与修复
 
@@ -50,6 +66,22 @@ args = ["--stdio"]
 | --- | --- | --- |
 | 双端对测 · peer | 两台电脑分别开始测量，用同一文件来回各发一次 | 对照两端协议、方向、字节数和完成事件，用 Get-FileHash 比较 SHA-256 |
 | 手机或其他终端 · phone | 用手机发到电脑，再发回手机 | 电脑读取本机事件，用户在对端确认文件能打开、内容一致 |
+
+### 自动测试 AirDrop 接收
+
+通过本机 MCP 调用只读工具 `test_events`。发送前用空游标标记当前位置，确认 `busy` 为 false 后再发送。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_events","arguments":{"cursor":""}}}
+```
+
+检查 `isError` 后把 `result.content[0].text` 解析为 JSON。下一次调用原样传回返回值里的 `cursor`。`more` 为 true 时立即翻页，否则可每秒查询一次。每个读取方独立保存游标，不受 `test_results` 的 32 条记录窗口限制。
+
+- 第 1 版每页最多 64 条事件，按 `seq` 递增排列。每条包含 `unix_ms`、接收进程分配的请求编号 `request` 和事件名 `event`。用相同编号关联 `asked`（文件数、链接数、预估总字节数）、`accepted` 和 `incoming`（进度采样，`done`、`total` 单位为字节）。
+- 每个请求只保留最新一条 `incoming` 进度，每次更新分配新序号。`seq` 可以跳号，是否缺失记录以 `gap` 为准。
+- `stored` 表示本地已保存。文件上传还会返回 `bytes`、`receive_ms` 和 `ack_sent`（本机是否成功写出响应）。内联内容或旧接收进程可能返回空值。耗时大于零时，MB/s = bytes / (1000 × receive_ms)。另行核对文件哈希和发送端结果，即使写出响应失败也不要直接重发。
+- `declined`、`expired`、`left`、`cancelled`、`timeout`、`lost` 表示本笔未成功。空页或电脑空闲均不能单独证明传输完成。
+- 首次调用后，桌面端在内存中保留最近 512 条事件。读取落后导致记录被覆盖、接收进程或桌面重启、MCP 关闭后重开、桌面丢失事件时，旧游标查询返回 `gap: true` 和空游标。此轮结果待核实，下一笔发送前再标记起点。接口不返回文件名、路径、对端标识或原始错误信息。
 
 ## 网卡调优
 

@@ -32,6 +32,7 @@ pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "AlwaysAccept",
     "RecentSenders",
     "StartWithWindows",
+    "QuitOnHomeClose",
     "Discoverable",
     "Language",
     "ServiceId",
@@ -120,11 +121,12 @@ pub struct Settings {
     pub sort_folder_language: String,
     pub sort_received_files: bool,
     pub preserve_timestamps: bool,
-    /// Senders accepted without asking.
+    /// Senders accepted without asking, see `trusted_senders`.
     pub always_accept: Vec<String>,
-    /// The last senders that asked ("name|model", newest first).
+    /// The last verified senders that asked, newest first, as in `always_accept`.
     pub recent_senders: Vec<String>,
     pub start_with_windows: bool,
+    pub quit_on_home_close: bool,
     pub discoverable: bool,
     pub language: String,
     /// The AirDrop receiver's mDNS instance name.
@@ -213,6 +215,7 @@ impl Default for Settings {
             always_accept: Vec::new(),
             recent_senders: Vec::new(),
             start_with_windows: true,
+            quit_on_home_close: false,
             discoverable: true,
             language: "auto".to_string(),
             service_id: String::new(),

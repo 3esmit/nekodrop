@@ -43,21 +43,25 @@ nekodrop drives the card itself and runs two "virtual interfaces" on it: one for
 
 | Network type | Concurrent |
 |---|---|
-| Open, WPA/WPA2-Personal | ✅ |
-| WPA2/WPA3 mixed | ✅ (joined with WPA2) |
-| Hidden networks | ✅ |
-| Networks with a web sign-in page (campus, hotel, airport) | ✅ Click **Open sign-in page** in the bottom-left **Wi-Fi** view |
-| WPA3-Personal only, Enhanced Open (OWE) | 🧪 Experimental, not well tested |
-| Enterprise 802.1X (eduroam, PEAP, …) | ❌ Not yet; falls back to On demand ([#158](https://github.com/zheznanohana/nekodrop/issues/158)) |
-| WEP, TKIP only, WPA/WPA2 mixed with TKIP for broadcasts | ❌ Not supported; nekodrop says why and runs on demand. Set the router to "WPA2-PSK (AES)", then choose Concurrent again in the tray menu |
+| Open, WPA2-Personal (AES), hidden networks | Connect from the Wi-Fi view |
+| WPA2/WPA3 mixed | Prefers SAE with a passphrase and protected management frames. A raw WPA2 key cannot be used for SAE. |
+| WPA2-PSK-SHA256, WPA3-SAE (including H2E group 19), Enhanced Open (OWE) | Available in 3.8.3 Preview |
+| WPA2/WPA3-Enterprise (802.1X) | Connect in Windows first. Uses a trusted Windows profile with server name and root CA. EAP-TLS, PEAP-MSCHAPv2 and TTLS use Windows EAPHost without prompting. User password methods require Windows logon credentials enabled in the profile. The 192-bit suite requires EAP-TLS. |
+| GCMP-128 / GCMP-256 | Intel IWM/IWX and MediaTek backends with Concurrent support |
+| WAPI | Choose WAPI-PSK in the Wi-Fi view. WAPI-CERT requires an administrator-provisioned [machine profile](https://github.com/zheznanohana/nekodrop/blob/main/docs/WAPI.zh-CN.md) for each access point. |
+| WPA2-PSK with CCMP unicast and a TKIP group key | Supported on compatible hardware for an explicit manual join only. Ordinary saved-network auto-connect does not add this policy. |
+| Static WEP (40/104), WPA or WPA2 with TKIP unicast | Inherited from an existing Windows connection only. TKIP requires Intel IWX firmware support. Prefer WPA2-AES or WPA3 when configuring a router. |
+| Networks with web sign-in (campus, hotel, airport) | Click **Open sign-in page** in the **Wi-Fi** view |
 
 ### Why some cards join only 5 GHz
 
-MediaTek **MT7902**, **MT7925 / RZ717**, **MT7922 / RZ616** (Diamond tier, verified up to 47.8 MB/s send / 41.5 MB/s receive in Concurrent mode), and **MT7920** (5 GHz Concurrent verified in [#505](https://github.com/zheznanohana/nekodrop/pull/505)) can **only join a router's 5 GHz band** in Concurrent mode (see [Supported cards](Supported-Cards-en)). If your Wi-Fi is 2.4 GHz only, Concurrent can't connect; nekodrop falls back to On demand and tells you why ([#162](https://github.com/zheznanohana/nekodrop/issues/162)). Turn on the router's 5 GHz band, or use On demand. Intel cards don't have this limit.
+MediaTek **MT7902**, **MT7925 / RZ717**, **MT7922 / RZ616** (Diamond tier, verified up to 47.8 MB/s send / 41.5 MB/s receive in Concurrent mode), **MT7921** (`14C3:7961` with `SUBSYS_46801A3B&REV_00` only), and **MT7920** (5 GHz Concurrent verified in [#505](https://github.com/zheznanohana/nekodrop/pull/505)) can **only join a router's 5 GHz band** in Concurrent mode (see [Supported cards](Supported-Cards-en)). If your Wi-Fi is 2.4 GHz only, Concurrent can't connect; nekodrop falls back to On demand and tells you why ([#162](https://github.com/zheznanohana/nekodrop/issues/162)). Turn on the router's 5 GHz band, or use On demand. Intel cards don't have this limit.
+
+MT7921 `14C3:7961` with `SUBSYS_46801A3B&REV_00` initially stays in On demand after installation or an upgrade that adds this support. Choose Concurrent through the normal mode selector to enable it. This explicit choice is remembered across restarts; choosing On demand or Off disables it. Other cards keep their existing defaults.
 
 ### Cards without Concurrent mode
 
-- **MediaTek MT7921 / RZ608 and MT7927 / RZ738**: On demand only.
+- **Other MT7921 boards, RZ608 and MT7927 / RZ738** support On demand only.
 - **All Realtek PCIe cards** (RTL8852CE, RTL8852BE, RTL8822CE, RTL8821CE, RTL8922AE, RTL8922AE-VS): On demand only.
 - **Supported Realtek USB adapters** (**RTL8832CU** Gold, **RTL8821CU** / **RTL8811CU** Silver): On demand only via WinUSB, handed back to the vendor driver after each transfer.
 
@@ -89,9 +93,9 @@ While the card is borrowed, **Windows loses Wi-Fi** and the taskbar Wi-Fi icon d
 | Your situation | Suggestion |
 |---|---|
 | Card supports Concurrent, you mostly use Wi-Fi, you AirDrop often | **Wi-Fi and AirDrop together** |
-| You need a hotspot, enterprise / campus 802.1X, or an app that wants a wireless adapter | **AirDrop only when sharing** |
+| You need a hotspot, an interactive 802.1X sign-in, or an app that requires a wireless adapter | **AirDrop only when sharing** |
 | You rarely AirDrop and want the vendor driver's full Wi-Fi speed | **AirDrop only when sharing** |
-| Card is MT7921, MT7927 or Realtek (PCIe or USB) | On demand only; either choice runs the same |
+| Card is an MT7921 outside the match above, RZ608, MT7927 or Realtek (PCIe or USB) | On demand only; either choice runs the same |
 | PC is on Ethernet | Concurrent is fine; Ethernet isn't affected. You can also disconnect nekodrop's Wi-Fi in the bottom-left **Wi-Fi** view for faster AirDrop |
 | You don't want to be visible for now | **AirDrop off** |
 

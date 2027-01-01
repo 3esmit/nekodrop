@@ -277,9 +277,9 @@ impl Engine {
             self.emit(json!({"event":"peer_gone","id":p.id}))
         }
     }
-    fn expire(&self) {
+    fn expire(&self, now: Instant) {
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, p| {
-            if p.seen.elapsed() < Duration::from_secs(75) {
+            if now.saturating_duration_since(p.seen) < Duration::from_secs(75) {
                 true
             } else {
                 self.emit(json!({"event":"peer_gone","id":p.id}));
@@ -289,21 +289,35 @@ impl Engine {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if slot
             .as_ref()
-            .is_some_and(|s| s.last.elapsed() >= Duration::from_secs(120))
+            .is_some_and(|s| now.saturating_duration_since(s.last) >= Duration::from_secs(120))
         {
             self.lose(&mut slot, "timed out")
         }
     }
     /// Run until shutdown, then drop outstanding connections and their staging files.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        self.run_server(Some(listener)).await;
+    }
+
+    // Discovery still runs when another app owns the TCP port (#934).
+    pub(crate) async fn run_server(self: Arc<Self>, listener: Option<TcpListener>) {
+        self.run_with_clock(listener, Instant::now).await;
+    }
+
+    pub(crate) async fn run_with_clock(self: Arc<Self>, listener: Option<TcpListener>, now: impl Fn() -> Instant) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => break,
-                _ = tick.tick() => self.expire(),
+                _ = tick.tick() => self.expire(now()),
                 Some(_) = tasks.join_next() => {},
-                result = listener.accept(), if tasks.len() < 128 => {
+                result = async {
+                    match &listener {
+                        Some(tcp) => tcp.accept().await,
+                        None => std::future::pending().await,
+                    }
+                }, if tasks.len() < 128 => {
                     if let Ok((tcp, addr)) = result {
                         let engine = self.clone();
                         tasks.spawn(async move {
@@ -654,14 +668,10 @@ mod tests {
         cfg.take_all = true;
         engine.configure(cfg);
         assert_eq!(engine.prepare(req, ip).await.0, 200);
-        engine.session.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().last -= Duration::from_secs(121);
-        engine.expire();
+        engine.expire(Instant::now() + Duration::from_secs(121));
         assert!(engine.session.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         engine.remember(&json!({"fingerprint":"other"}), ip);
-        Arc::get_mut(engine.peers.lock().unwrap_or_else(|e| e.into_inner()).get_mut("other").unwrap())
-            .unwrap()
-            .seen -= Duration::from_secs(76);
-        engine.expire();
+        engine.expire(Instant::now() + Duration::from_secs(76));
         assert!(engine.peers.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         let mut found = vec![];
         while let Ok(e) = events.try_recv() {
@@ -735,6 +745,46 @@ mod tests {
         assert!(names.contains(&"相册/2024/.ehviewer"));
         assert!(names.contains(&"escape.txt"));
         assert!(names.contains(&"Windows/note.txt"));
+    }
+
+    #[tokio::test]
+    async fn long_sibling_albums_do_not_mix_pages_or_metadata() {
+        let d = temp().unwrap();
+        let root = d.path();
+        let mut cfg = Config::new("receiver".into(), root.into());
+        cfg.take_all = true;
+        let (engine, mut events) = Engine::new(cfg, Identity::load(None).unwrap(), 0);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let base = "a".repeat(170);
+        let req = json!({
+            "files": {
+                "1": {"fileName": format!("download/{base}1/page.webp"), "size": 0},
+                "2": {"fileName": format!("download/{base}2/page.webp"), "size": 0},
+                "3": {"fileName": format!("download/{base}1/.ehviewer"), "size": 0}
+            }
+        });
+        assert_eq!(engine.prepare(req, ip).await.0, 204);
+        let mut stored = None;
+        while let Ok(ev) = events.try_recv() {
+            if ev["event"] == "stored" {
+                stored = Some(ev);
+            }
+        }
+        let stored = stored.expect("stored event");
+        let names = stored["names"].as_array().unwrap();
+        assert_eq!(names.len(), 3);
+        let mut pages = std::collections::BTreeSet::new();
+        for value in names {
+            let name = value.as_str().unwrap();
+            assert!(root.join(name).is_file());
+            assert_eq!(name.split('/').count(), 3);
+            if let Some(album) = name.strip_suffix("/page.webp") {
+                pages.insert(album);
+            }
+        }
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().any(|album| root.join(album).join(".ehviewer").is_file()));
+        assert!(!root.join("download/page.webp").exists());
     }
 
     #[tokio::test]

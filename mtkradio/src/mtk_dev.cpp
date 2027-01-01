@@ -8,6 +8,9 @@
 #include "mtk_dev.h"
 #include "mtk_patch.h"
 #include "mtk_platform.h"
+#include "mtk_dma_stop.h"
+#include "mtk_recovery.h"
+#include "mtk_wfsys_reset.h"
 
 namespace mtk {
 
@@ -323,13 +326,27 @@ void MtkDevice::log(const std::string &msg) {
  * Register Address Translation & Access
  * -------------------------------------------------------------------------- */
 uint32_t MtkDevice::remap_l1(uint32_t addr) {
+  if (_proxy.failed() || !_register_error.empty()) return 0;
   const uint32_t offset = addr & MT_HIF_REMAP_L1_OFFSET;
   const uint32_t base = (addr >> 16) & 0xffffu;
   if (_l1_base != base) {
     uint32_t cur = _proxy.read32(MT_HIF_REMAP_L1);
+    if (_proxy.failed()) return 0;
+    if (cur == UINT32_MAX || cur == 0xdeadfeedu) {
+      _register_error = "register proxy I/O failed: register mapping is unreadable (L1=" + hex32(cur) + ")";
+      log(_register_error);
+      return 0;
+    }
     cur = (cur & ~MT_HIF_REMAP_L1_MASK) | field_prep(MT_HIF_REMAP_L1_MASK, base);
-    _proxy.write32(MT_HIF_REMAP_L1, cur);
-    (void)_proxy.read32(MT_HIF_REMAP_L1); /* flush posted write */
+    if (!_proxy.write32(MT_HIF_REMAP_L1, cur)) return 0;
+    const uint32_t selected = _proxy.read32(MT_HIF_REMAP_L1); /* flush posted write */
+    if (_proxy.failed()) return 0;
+    if (selected == UINT32_MAX || selected == 0xdeadfeedu ||
+        field_get(MT_HIF_REMAP_L1_MASK, selected) != base) {
+      _register_error = "register proxy I/O failed: register mapping is unreadable (L1 readback=" + hex32(selected) + ")";
+      log(_register_error);
+      return 0;
+    }
     _l1_base = base;
   }
   return MT_HIF_REMAP_BASE_L1 + offset;
@@ -352,32 +369,51 @@ uint32_t MtkDevice::translate_addr(uint32_t addr) {
 }
 
 uint32_t MtkDevice::rr(uint32_t addr) {
-  return _proxy.read32(translate_addr(addr));
+  if (_proxy.failed() || !_register_error.empty()) return UINT32_MAX;
+  const uint32_t off = translate_addr(addr);
+  if (_proxy.failed() || !_register_error.empty()) return UINT32_MAX;
+  return _proxy.read32(off);
 }
 
 void MtkDevice::wr(uint32_t addr, uint32_t val) {
-  _proxy.write32(translate_addr(addr), val);
+  if (_proxy.failed() || !_register_error.empty()) return;
+  const uint32_t off = translate_addr(addr);
+  if (_proxy.failed() || !_register_error.empty()) return;
+  _proxy.write32(off, val);
 }
 
 void MtkDevice::rmw(uint32_t addr, uint32_t mask, uint32_t val) {
+  if (_proxy.failed() || !_register_error.empty()) return;
   const uint32_t off = translate_addr(addr);
+  if (_proxy.failed() || !_register_error.empty()) return;
   uint32_t cur = _proxy.read32(off);
+  if (_proxy.failed()) return;
+  if (addr == MT_WFSYS_SW_RST_B && (cur == UINT32_MAX || cur == 0xdeadfeedu)) {
+    _register_error = "register proxy I/O failed: invalid WFSYS reset register " + hex32(cur);
+    log(_register_error);
+    return;
+  }
   cur = (cur & ~mask) | val;
   _proxy.write32(off, cur);
 }
 
 uint32_t MtkDevice::l1_rr(uint32_t addr) {
-  return _proxy.read32(remap_l1(addr));
+  const uint32_t off = remap_l1(addr);
+  if (_proxy.failed() || !_register_error.empty()) return UINT32_MAX;
+  return _proxy.read32(off);
 }
 
 void MtkDevice::l1_wr(uint32_t addr, uint32_t val) {
-  _proxy.write32(remap_l1(addr), val);
+  const uint32_t off = remap_l1(addr);
+  if (_proxy.failed() || !_register_error.empty()) return;
+  _proxy.write32(off, val);
 }
 
 bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned timeout_ms) {
   const uint64_t deadline = now_ms() + timeout_ms;
   for (;;) {
     const uint32_t v = rr(addr);
+    if (_proxy.failed() || !_register_error.empty()) return false;
     if (v != 0xdeadfeedu && v != 0xffffffffu && (v & mask) == want) return true;
     if (now_ms() >= deadline) return false;
     plat::sleep_ms(1);
@@ -390,27 +426,87 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
 /* NekoDropService looks for this text: it then stops retrying and keeps the vendor driver
  * off the card (#338). Keep it in step with Supervisor.OffBusMarker. */
 static const char *const kOffBus = "the card stopped answering on PCIe (every register reads 0xffffffff)";
+static const char *const kRecoveryPowerCycle =
+    "Shut the PC down, unplug its power for a minute, then start it again.";
 
 /* The PCIe MAC, the always-on power control and the Wi-Fi subsystem all read all-ones: the
  * device is off the bus, not merely asleep or owned by the firmware. */
 bool MtkDevice::off_bus() {
-  return _proxy.read32(MT_PCIE_MAC_PM) == 0xffffffffu && rr(MT_CONN_ON_LPCTL) == 0xffffffffu &&
-         rr(MT_WFSYS_SW_RST_B) == 0xffffffffu;
+  const uint32_t pm = _proxy.read32(MT_PCIE_MAC_PM);
+  // These BAR offsets need no remap writes. Keep a physical all-ones diagnosis
+  // possible even when the guarded L1 selector has already stopped access.
+  if (pm == UINT32_MAX && !_proxy.failed()) {
+    const uint32_t mapping = _proxy.read32(MT_HIF_REMAP_L1);
+    const uint32_t command = _proxy.read32(MT_PCIE_MAC_CFG_COMMAND);
+    if (mapping == UINT32_MAX && command == UINT32_MAX && !_proxy.failed()) return true;
+  }
+  const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+  const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+  const bool all_ones = pm == 0xffffffffu && lpctl == 0xffffffffu && rst == 0xffffffffu;
+  // read32 also returns all-ones on an IOCTL failure. Only successful register
+  // reads can establish the off-bus marker consumed by the service.
+  if (all_ones || _proxy.failed()) {
+    log("card check: PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
+        " WFSYS_RST=" + hex32(rst) + " proxy_error=" + std::to_string(_proxy.error_code()));
+  }
+  return all_ones && !_proxy.failed() && _register_error.empty();
 }
 
-bool MtkDevice::driver_own(std::string &error) {
+bool MtkDevice::proxy_error(std::string &error) const {
+  if (_proxy.failed()) {
+    error = "register proxy I/O failed (Windows error " + std::to_string(_proxy.error_code()) + ")";
+    return true;
+  }
+  if (!_register_error.empty()) { error = _register_error; return true; }
+  return false;
+}
+
+bool MtkDevice::clear_close_ops() {
+  if (!_proxy.set_close_ops({})) {
+    log("shutdown: could not clear emergency close operations (Windows error " +
+        std::to_string(_proxy.error_code()) + ")");
+    return false;
+  }
+  log("shutdown: emergency close operations cleared");
+  return true;
+}
+
+bool MtkDevice::log_power_state(const char *stage) {
+  const uint32_t pm = _proxy.read32(MT_PCIE_MAC_PM);
+  const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+  const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+  const uint32_t dma = rr(MT_WFDMA0_GLO_CFG);
+  const uint32_t ext = rr(MT_WFDMA0_GLO_CFG_EXT0);
+  log(std::string(stage) + ": PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
+      " WFSYS_RST=" + hex32(rst) + " DMA=" + hex32(dma) + " DMA_EXT=" + hex32(ext) +
+      " proxy_error=" + std::to_string(_proxy.error_code()));
+  if (pm == UINT32_MAX && !_proxy.failed() && off_bus()) {
+    log(kOffBus);
+    return false;
+  }
+  std::string error;
+  if (proxy_error(error)) {
+    log(std::string(stage) + ": " + error);
+    return false;
+  }
+  return true;
+}
+
+bool MtkDevice::driver_own(std::string &error, bool allow_reset_recovery) {
   auto owned = [this](uint32_t &lpctl, uint32_t &rst) {
     lpctl = rr(MT_CONN_ON_LPCTL);
     rst = rr(MT_WFSYS_SW_RST_B);
-    return lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
+    return !_proxy.failed() && lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
            rst != 0xdeadfeedu && rst != 0xffffffffu;
   };
   auto handshake = [&](unsigned timeout_ms, uint32_t &lpctl, uint32_t &rst) {
     const uint64_t deadline = now_ms() + timeout_ms;
     for (;;) {
+      if (_proxy.failed()) return false;
       wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
       for (int i = 0; i < 50; i++) {
         if (owned(lpctl, rst)) return true;
+        if (_proxy.failed()) return false;
         if (now_ms() >= deadline) return false;
         plat::sleep_ms(1);
       }
@@ -420,10 +516,27 @@ bool MtkDevice::driver_own(std::string &error) {
   /* If already driver-owned (OWN_SYNC == 0 and WFSYS_RST valid), do NOT write CLR_OWN again:
    * writing redundant CLR_OWN while in ROM mode can desync the ROM's LPCTL state machine. */
   uint32_t lpctl = 0, rst = 0;
-  if (owned(lpctl, rst)) return true;
+  const bool already_owned = owned(lpctl, rst);
+  const uint32_t pm = _proxy.read32(MT_PCIE_MAC_PM);
+  log("driver own initial: PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
+      " WFSYS_RST=" + hex32(rst) + " proxy_error=" + std::to_string(_proxy.error_code()));
+  if (already_owned && !_proxy.failed()) return true;
+  if (pm == UINT32_MAX && !_proxy.failed() && off_bus()) { error = kOffBus; return false; }
+  if (proxy_error(error)) return false;
+  if (pm == 0xffffffffu && lpctl == 0xffffffffu && rst == 0xffffffffu) {
+    error = kOffBus;
+    return false;
+  }
   if (handshake(500, lpctl, rst)) return true;
   if (off_bus()) {
     error = kOffBus;
+    return false;
+  }
+  if (proxy_error(error)) return false;
+
+  if (!allow_reset_recovery) {
+    error = "timeout waiting for driver own; recovery remains paused. ";
+    error += kRecoveryPowerCycle;
     return false;
   }
 
@@ -449,35 +562,62 @@ bool MtkDevice::driver_own(std::string &error) {
     log("driver own recovered (LPCTL=" + hex32(lpctl) + " WFSYS_RST=" + hex32(rst) + ")");
     return true;
   }
+  if (proxy_error(error)) return false;
   error = "timeout waiting for driver own (" + first + "; after recovery LPCTL=" + hex32(lpctl) +
           " WFSYS_RST=" + hex32(rst) + ")";
   return false;
 }
 
 bool MtkDevice::wfsys_reset(std::string &error) {
-  /* Exact match to upstream mt792x_wfsys_reset_default():
+  if (proxy_error(error)) return false;
+  struct Registers {
+    MtkDevice &device;
+    RegProxy &proxy;
+    uint32_t &remap;
+    unsigned writes = 0;
+    bool failed() const { return proxy.failed() || !device._register_error.empty(); }
+    void invalidate_remap() { remap = 0xffffffffu; }
+    uint32_t read(uint32_t address) {
+      const uint32_t value = device.rr(address);
+      device.log(std::string("WFSYS reset before ") + (writes ? "release" : "assert") +
+                 ": value=" + hex32(value));
+      if (!proxy.failed() && device._register_error.empty() &&
+          (value == UINT32_MAX || value == 0xdeadfeedu))
+        device._register_error = "register proxy I/O failed: invalid WFSYS reset register " + hex32(value);
+      return value;
+    }
+    void write(uint32_t address, uint32_t value) {
+      device.log(std::string("WFSYS reset ") + (writes ? "release" : "assert") +
+                 ": value=" + hex32(value));
+      device.wr(address, value);
+      ++writes;
+    }
+    bool poll_reg(uint32_t address, uint32_t mask, uint32_t want, unsigned timeout) {
+      return device.poll_reg(address, mask, want, timeout);
+    }
+    void sleep_ms(unsigned ms) { plat::sleep_ms(ms); }
+  } regs{*this, _proxy, _l1_base};
+  /* Match the timing of upstream mt792x_wfsys_reset_default():
    * toggle WFSYS_SW_RST_B and wait for WFSYS_SW_INIT_DONE + 50 ms ROM boot.
    * Do NOT write SET_OWN or redundant CLR_OWN, and do NOT poll MISC==1 (it stays 0 until FW). */
-  clear(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
-  plat::sleep_ms(50);
-  set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
   /* 2 s, not 500 ms: an MT7921 taken back after an idle spell was still at RST=1 then (#338).
    * A card that is ready sooner is not held up. */
-  if (!poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 2000)) {
+  if (!reset_wfsys(regs)) {
     if (off_bus()) {
       error = kOffBus;
       return false;
     }
+    if (proxy_error(error)) return false;
     error = "timeout waiting for WFSYS_SW_INIT_DONE (RST=" + hex32(rr(MT_WFSYS_SW_RST_B)) + ")";
     return false;
   }
-  plat::sleep_ms(50);
   return true;
 }
 
-bool MtkDevice::probe(std::string &error) {
+bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
   if (!_proxy.is_open()) {
     if (!_proxy.open(error)) return false;
+    _register_error.clear();
   }
 
   log("regproxy opened: PCI " + hex32((_proxy.vendor() << 16) | _proxy.device()) +
@@ -492,8 +632,42 @@ bool MtkDevice::probe(std::string &error) {
     return false;
   }
 
+  const auto check_cleanup = [&]() {
+    struct Registers {
+      RegProxy &proxy;
+      uint32_t dma = 0;
+      uint32_t dma_config() { return dma = proxy.read32(MT_WFDMA0_GLO_CFG); }
+      bool failed() const { return proxy.failed(); }
+      bool clear_close_ops() { return proxy.set_close_ops({}); }
+    } regs{_proxy};
+    const auto cleanup = verify_recovery_cleanup(regs);
+    log("recovery check: DMA=" + hex32(regs.dma) +
+        " proxy_error=" + std::to_string(_proxy.error_code()));
+    switch (cleanup) {
+    case RecoveryCleanup::Verified:
+      log("recovery check: DMA stopped and emergency close operations cleared");
+      return true;
+    case RecoveryCleanup::RegisterIo:
+      proxy_error(error);
+      return false;
+    case RecoveryCleanup::Unreadable:
+      error = "DMA state is unreadable; recovery remains paused";
+      return false;
+    case RecoveryCleanup::DmaActive:
+      error = "DMA is still enabled or busy; recovery remains paused. ";
+      error += kRecoveryPowerCycle;
+      return false;
+    case RecoveryCleanup::CloseOpsFailed:
+      error = "could not verify emergency close operation cleanup (Windows error " +
+              std::to_string(_proxy.error_code()) + ")";
+      return false;
+    }
+    return false;
+  };
   /* Take driver ownership before reading chip ID registers. */
-  if (!driver_own(error)) return false;
+  // A recovery probe must not escalate a failed handshake into reset writes
+  // before it has been able to verify that DMA stopped.
+  if (!driver_own(error, !verify_cleanup)) return false;
 
   _chip_id = l1_rr(MT_HW_CHIPID) & 0xffffu;
   // Linux mt7921/pci.c: MT7920 can report the MT7921 ID with HW_BOUND bit 7 set.
@@ -506,15 +680,20 @@ bool MtkDevice::probe(std::string &error) {
     if (bound & (1u << 7)) _chip_id = 0x7920;
   }
   _hw_rev = l1_rr(MT_HW_REV) & 0xffu;
-  const uint32_t pcie_cmd = _proxy.read32(0x11004);
+  const uint32_t pcie_cmd = _proxy.read32(MT_PCIE_MAC_CFG_COMMAND);
   const uint32_t pcie_pm = _proxy.read32(MT_PCIE_MAC_PM);
   log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev) +
       " pcie_cfg_cmd=" + hex32(pcie_cmd) + " pcie_pm=" + hex32(pcie_pm));
+
+  if (proxy_error(error)) return false;
 
   if (_chip_id != 0x7922 && _chip_id != 0x7961 && _chip_id != 0x7920) {
     error = "unexpected MediaTek chip_id " + hex32(_chip_id);
     return false;
   }
+  // Firmware ownership can hide WFDMA registers. Check only after driver-own
+  // succeeds; its initial I/O and off-bus checks still gate the handshake.
+  if (verify_cleanup && !check_cleanup()) return false;
   return true;
 }
 
@@ -522,24 +701,13 @@ bool MtkDevice::probe(std::string &error) {
  * WFDMA Ring Setup & Polling
  * -------------------------------------------------------------------------- */
 bool MtkDevice::dma_disable(bool force, std::string &error) {
-  clear(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
-                               MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
-                               MT_WFDMA0_GLO_CFG_OMIT_TX_INFO | MT_WFDMA0_GLO_CFG_OMIT_RX_INFO |
-                               MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
-  if (!poll_reg(MT_WFDMA0_GLO_CFG,
-                MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 500)) {
+  if (!disable_wfdma(*this, force)) {
+    if (proxy_error(error)) return false;
     error = "WFDMA failed to go idle";
     return false;
   }
+  if (proxy_error(error)) return false;
 
-  /* Disable interrupts (we poll in user mode). */
-  wr(MT_WFDMA0_HOST_INT_ENA, 0);
-  wr(MT_PCIE_MAC_INT_ENABLE, 0);
-
-  if (force) {
-    clear(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
-    set(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
-  }
   _dma_running = false;
   _tx_pending_kick = false;
   return true;
@@ -655,6 +823,8 @@ void MtkDevice::program_ring(const Ring &r, bool is_rx) {
 }
 
 bool MtkDevice::dma_enable(std::string &error) {
+  // mt792x_dma_enable keeps the stop sequence's DMASHDL disable/bypass policy;
+  // it enables WFDMA below without restoring the scheduler bits.
   /* Prefetch settings for MT7921/MT7922 (mt792x_dma.c lines 265-279) */
   wr(MT_WFDMA0_RX_RING0_EXT_CTRL, prefetch_val(0x000, 0x4));
   wr(MT_WFDMA0_RX_RING2_EXT_CTRL, prefetch_val(0x040, 0x4));
@@ -766,7 +936,11 @@ bool MtkDevice::dma_init(std::string &error) {
       {MT_HIF_REMAP_L1, l1_wfsys, 1}, /* point L1 remap window to MT_WFSYS_SW_RST_B */
       {wfsys_off, WFSYS_SW_RST_B, 3}, /* hold WFSYS in reset on crash */
   };
-  _proxy.set_close_ops(close_ops);
+  if (!_proxy.set_close_ops(close_ops)) {
+    error = "could not register emergency close operations (Windows error " +
+            std::to_string(_proxy.error_code()) + ")";
+    return false;
+  }
 
   if (!dma_disable(true, error)) return false;
 
@@ -868,7 +1042,7 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
             " int_sta=" + hex32(rr(MT_WFDMA0_HOST_INT_STA)) +
             " dmashdl=" + hex32(rr(MT_DMASHDL_SW_CONTROL)) +
             " hif_misc=" + hex32(rr(MT_WFDMA_EXT_CSR_HIF_MISC)) +
-            " pcie_sta=" + hex32(_proxy.read32(0x11004)) +
+            " pcie_sta=" + hex32(_proxy.read32(MT_PCIE_MAC_CFG_COMMAND)) +
             " pcie_devsta=" + hex32(_proxy.read32(0x11088)));
         return false;
       }
@@ -1307,7 +1481,7 @@ bool MtkDevice::mcu_set_eeprom() {
     uint8_t buffer_mode;
     uint8_t format;
     uint16_t len;
-  } req{0 /* EE_MODE_EFUSE */, 0 /* EE_FORMAT_WHOLE */, 0};
+  } req{0 /* EE_MODE_EFUSE */, 1 /* EE_FORMAT_WHOLE */, 0};
   return mcu_send(MCU_CMD_EXT_CID, MCU_EXT_CMD_EFUSE_BUFFER_MODE, MCU_Q_SET, &req, sizeof(req),
                   true);
 }
@@ -1431,8 +1605,16 @@ bool MtkDevice::open(const Options &options, std::string &error) {
   set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
   std::string dma_error;
   if (!dma_disable(false, dma_error)) log("note: " + dma_error + " before the subsystem reset");
+  if (!log_power_state("bring-up before WFSYS")) {
+    if (!proxy_error(error)) error = kOffBus;
+    return false;
+  }
   /* Reset WF subsystem out of any previous OS driver firmware state into clean ROM boot. */
   if (!wfsys_reset(error)) return false;
+  if (!log_power_state("bring-up after WFSYS")) {
+    if (!proxy_error(error)) error = kOffBus;
+    return false;
+  }
   if (!driver_own(error)) return false;
   if (!dma_init(error)) return false;
   if (!load_firmware(options.firmware_dir, error)) return false;
@@ -2004,11 +2186,25 @@ bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz, uint8_t switch_
 
 bool MtkDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]) {
   if (!set_address(address)) return false;
-  return set_channel(channel, width_mhz);
+  if (!set_channel(channel, width_mhz)) return false;
+  set_awdl_channel(channel, width_mhz);
+  return true;
+}
+
+void MtkDevice::set_awdl_channel(uint8_t channel, unsigned width_mhz) {
+  width_mhz = channel <= 14 ? 20u : width_mhz;
+  if (_awdl_channel != channel || _awdl_width_mhz != width_mhz) {
+    for (auto &peer : _peers) {
+      peer.phy_attempts = 0;
+      peer.phy_retry_ms = 0;
+    }
+  }
+  _awdl_channel = channel;
+  _awdl_width_mhz = width_mhz;
 }
 
 bool MtkDevice::refresh_rx_path() {
-  if (!_dma_running || !_fw_loaded || off_bus()) return false;
+  if (!_dma_running || !_fw_loaded || off_bus() || _proxy.failed()) return false;
   _rx_path_set = false;
   const bool ok = set_channel(_channel, _width_mhz);
   rx_ring_commit(_rx_data);
@@ -2026,6 +2222,7 @@ bool MtkDevice::recover_from_rx_stall(std::string &error) {
     error = kOffBus;
     return false;
   }
+  if (proxy_error(error)) return false;
   const uint8_t saved_ch = _channel;
   const unsigned saved_w = _width_mhz ? _width_mhz : 80u;
   const std::array<uint8_t, 6> saved_mac = _mac;
@@ -2112,7 +2309,7 @@ bool MtkDevice::recover_from_rx_stall(std::string &error) {
   };
   if (!load_firmware(_firmware_dir, error)) return fail_after_dma(nullptr);
   if (!mac_init(error)) return fail_after_dma(nullptr);
-  if (!start_monitor(saved_ch, saved_w, saved_mac.data())) {
+  if (!set_address(saved_mac.data()) || !set_channel(saved_ch, saved_w)) {
     const std::string msg = "failed to restore monitor state on ch " + std::to_string(saved_ch);
     return fail_after_dma(msg.c_str());
   }
@@ -2151,11 +2348,25 @@ bool MtkDevice::send_sniffer(bool enable) {
   return mcu_send_uni(0x24u, &req, sizeof(req), true);
 }
 
+bool MtkDevice::peer_phy_matches(const PeerEntry &peer) const {
+  const auto caps = awdl_peer_caps(peer.mac.data());
+  return !peer.phy_dirty && peer.caps == caps && peer.programmed_bw == awdl_peer_bw(caps);
+}
+
+bool MtkDevice::peer_rate_ready(const PeerEntry &peer) const {
+  // Keep BA state across temporary visits. Only use its programmed rate table
+  // on a channel whose band and width can carry that table's rates.
+  const auto current = current_peer_caps(peer.mac.data());
+  return (peer.caps.ht || peer.caps.vht) && peer_phy_matches(peer) &&
+         current == peer.caps && current_peer_bw(current) == peer.programmed_bw;
+}
+
 bool MtkDevice::peer_tx_ba_active(const uint8_t mac[6], uint8_t tid) const {
   if (!mac || tid >= 8) return false;
   for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
     if (_peers[wcid].in_use && std::memcmp(_peers[wcid].mac.data(), mac, 6) == 0) {
-      return _peers[wcid].tx_ba_active[tid];
+      // A stale PHY must not keep queued long A-MSDUs or new aggregates alive.
+      return _peers[wcid].tx_ba_active[tid] && peer_rate_ready(_peers[wcid]);
     }
   }
   return false;
@@ -2165,7 +2376,8 @@ bool MtkDevice::peer_tx_ba_amsdu(const uint8_t mac[6], uint8_t tid) const {
   if (!mac || tid >= 8) return false;
   for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
     if (_peers[wcid].in_use && std::memcmp(_peers[wcid].mac.data(), mac, 6) == 0) {
-      return _peers[wcid].tx_ba_active[tid] && _peers[wcid].tx_ba_amsdu[tid];
+      const auto &peer = _peers[wcid];
+      return peer.tx_ba_active[tid] && peer.tx_ba_amsdu[tid] && peer_rate_ready(peer);
     }
   }
   return false;
@@ -2194,16 +2406,143 @@ int MtkDevice::find_peer_wcid(const uint8_t mac[6]) {
   return -1;
 }
 
-/* Max MPDU 3895B, RX LDPC, SGI80, RX STBC 1, Max AMPDU Exp 7 (1 MiB) */
-constexpr uint32_t kPeerVhtCap = 0x03800130u;
+void MtkDevice::note_peer_caps(const uint8_t *frame, size_t len) {
+  if (!_peer_caps.note(frame, len, now_ms(), [&](const uint8_t *mac) {
+        return std::any_of(_peers.begin() + 1, _peers.begin() + kApWcid,
+            [&](const PeerEntry &peer) {
+              return peer.in_use && !std::memcmp(peer.mac.data(), mac, 6);
+            });
+      })) return;
+  // A new capability revision gets its own bounded update attempts.
+  for (auto &peer : _peers) {
+    if (peer.in_use && !std::memcmp(peer.mac.data(), frame + 10, 6)) {
+      peer.phy_attempts = 0;
+      peer.phy_retry_ms = 0;
+    }
+  }
+  const auto caps = awdl_peer_caps(frame + 10);
+  log("AWDL peer PHY " + mac_str(frame + 10) + ": HT=" + std::to_string(caps.ht) +
+      " VHT=" + std::to_string(caps.vht) + " HE=" + std::to_string(caps.he) +
+      " streams=" + std::to_string(caps.nss()) +
+      " width=" + std::to_string(20u << awdl_peer_bw(caps)));
+}
+
+TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &requested, bool prefer_ht) const {
+  if (!prefer_ht && !requested.is_ht && !requested.is_vht) return requested;
+  const auto caps = current_peer_caps(mac);
+  TxParams p = requested;
+  TxParams legacy;
+  legacy.no_ack = requested.no_ack;
+  if (prefer_ht) {
+    p.is_vht = caps.vht;
+    p.is_ht = !caps.vht && caps.ht;
+    p.nss = caps.nss();
+    p.mcs = p.is_vht ? 7u : static_cast<uint8_t>(8u * p.nss - 1u);
+    p.bw = current_peer_bw(caps);
+    p.sgi = true;
+  }
+  if (p.is_vht && !caps.vht) {
+    p.is_vht = false;
+    p.is_ht = caps.ht;
+    p.mcs = static_cast<uint8_t>(8u * (std::clamp<uint8_t>(p.nss, 1, caps.nss()) - 1u) +
+                                 std::min<uint8_t>(p.mcs, 7));
+  }
+  if ((p.is_ht && !caps.ht) || (!caps.ht && !caps.vht)) return legacy;
+  if (!p.is_ht && !p.is_vht) return p;
+  p.nss = std::max<uint8_t>(1u, std::min(p.nss, caps.nss()));
+  p.bw = std::min(p.bw, current_peer_bw(caps));
+  if (p.is_vht) {
+    // VHT MCS 9 isn't defined at 20 MHz for one or two spatial streams.
+    uint8_t max_mcs = p.bw == 0 ? 8 : 9;
+    for (unsigned i = 0; i < p.nss; ++i) {
+      const unsigned map = (caps.vht_rx_mcs >> (2u * i)) & 3u;
+      max_mcs = std::min<uint8_t>(max_mcs, static_cast<uint8_t>(7u + map));
+    }
+    p.mcs = std::min(p.mcs, max_mcs);
+  } else {
+    p.mcs = std::min<uint8_t>(p.mcs, 15u);
+    while (!(caps.ht_mcs[p.mcs / 8u] & (1u << (p.mcs & 7u)))) {
+      if (!p.mcs) return legacy;
+      --p.mcs;
+    }
+    p.nss = static_cast<uint8_t>(p.mcs / 8u + 1u);
+  }
+  p.sgi = p.sgi && caps.sgi(p.bw);
+  return p;
+}
+
+std::array<uint8_t, 104> MtkDevice::build_peer_phy_update(
+    uint8_t wcid, const AwdlPeerCaps &caps, uint8_t bandwidth, uint8_t ht_ampdu) {
+  // Connac2 uses 2 for the 16 us HE packet extension in both record versions.
+  const uint8_t packet_extension = caps.he ? 2u : 0u;
+  constexpr size_t kPhyBytes = 12, kHeBytes = 28, kHeV2Bytes = 28, kRaBytes = 16, kStateBytes = 12;
+  std::array<uint8_t, 104> ext{};
+  ext[0] = 0; /* bss_idx */
+  ext[1] = wcid;
+  ext[2] = 5; /* tlv_num */
+  ext[4] = 1; /* is_tlv_append */
+  ext[5] = 0; /* muar_idx */
+
+  auto put16 = [](uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>(v >> 8);
+  };
+  auto put32 = [](uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+  };
+
+  uint8_t *phy = ext.data() + 8;
+  put16(phy, 0x15); /* STA_REC_PHY */
+  put16(phy + 2, kPhyBytes);
+  put16(phy + 4, 0x0540);
+  phy[6] = (1u << 3) | (caps.ht ? 1u << 4 : 0u) | (caps.vht ? 1u << 5 : 0u) |
+           (caps.he ? 1u << 6 : 0u);
+  phy[7] = ht_ampdu;
+
+  uint8_t *he = phy + kPhyBytes;
+  put16(he, 0x0e); /* STA_REC_HE */
+  put16(he + 2, kHeBytes);
+  put32(he + 4, caps.he ? (1u << 6) | (1u << 4) : 0u);
+  he[10] = caps.he ? 2u : 0u;
+  he[18] = packet_extension;
+  put16(he + 20, caps.he ? 0xfffcu : 0xffffu); /* HE baseline: 1SS MCS 0-7 */
+
+  uint8_t *he_v2 = he + kHeBytes;
+  put16(he_v2, 0x19); /* STA_REC_HE_V2 */
+  put16(he_v2 + 2, kHeV2Bytes);
+  he_v2[8] = caps.he ? 0x40u : 0u;
+  he_v2[10] = caps.he ? 0x04u : 0u;
+  he_v2[11] = caps.he ? 0x20u : 0u;
+  he_v2[21] = packet_extension;
+  put16(he_v2 + 22, caps.he ? 0xfffcu : 0xffffu);
+
+  uint8_t *ra = he_v2 + kHeV2Bytes;
+  put16(ra, 0x01); /* STA_REC_RA */
+  put16(ra + 2, kRaBytes);
+  put16(ra + 4, 0x3fc0); /* 5 GHz OFDM legacy rates */
+  ra[6] = caps.ht_mcs[0];
+  ra[7] = caps.ht_mcs[1];
+
+  uint8_t *st = ra + kRaBytes;
+  put16(st, 0x07); /* STA_REC_STATE */
+  put16(st + 2, kStateBytes);
+  st[8] = 2; /* Associated */
+  st[9] = bandwidth | ((caps.nss() - 1u) << 4);
+
+  return ext;
+}
 
 bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
+  const AwdlPeerCaps caps = awdl_peer_caps(mac);
   if (wcid == 0 || wcid >= kApWcid) return false;
 
   /* Clear WTBL admission counter before programming/reusing wcid. */
   rmw(MT_WTBL_UPDATE, MT_WTBL_UPDATE_WLAN_IDX,
       field_prep(MT_WTBL_UPDATE_WLAN_IDX, wcid) | MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-  (void)poll_reg(MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 100);
+  if (!poll_reg(MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 100)) return false;
 
 #pragma pack(push, 1)
   struct PeerStaRecMsg {
@@ -2322,13 +2661,13 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.ht_tag = STA_REC_HT;
   req.ht_len = 8;
-  req.ht_cap = 0x016fu; /* HT RX LDPC, 40 MHz, SMPS disabled, SGI20/40, RX STBC 1, Max AMSDU 3839B */
+  req.ht_cap = caps.ht ? caps.ht_cap : 0;
 
   req.vht_tag = STA_REC_VHT;
   req.vht_len = 16;
-  req.vht_cap = kPeerVhtCap;
-  req.vht_rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
-  req.vht_tx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
+  req.vht_cap = caps.vht ? caps.vht_cap & ~3u : 0;
+  req.vht_rx_mcs_map = caps.vht_rx_mcs;
+  req.vht_tx_mcs_map = caps.vht_tx_mcs;
 
   req.wtbl_tlv_tag = STA_REC_WTBL;
   req.wtbl_tlv_len = 76; /* 4 + 8 + 20 + 12 + 8 + 12 + 12 */
@@ -2357,116 +2696,164 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.wht_tag = WTBL_HT;
   req.wht_len = 12;
-  req.wht_ht = 1;
-  req.wht_ldpc = 1;
-  req.wht_af = 7; /* max(ht_af=3, vht_af=7) for 1 MiB VHT A-MPDU */
+  req.wht_ht = caps.ht ? 1u : 0u;
+  req.wht_ldpc = caps.ht && caps.ldpc(false) ? 1u : 0u;
+  const uint8_t ht_ampdu = caps.ht_ampdu(uses_64k_ht_ampdu());
+  req.wht_af = std::max<uint8_t>(ht_ampdu & 3u,
+                                caps.vht ? (caps.vht_cap >> 23) & 7u : 0u);
+  req.wht_mm = ht_ampdu >> 2;
 
   req.wvht_tag = WTBL_VHT;
   req.wvht_len = 12;
-  req.wvht_ldpc = 1;
-  req.wvht_vht = 1;
+  req.wvht_ldpc = caps.vht && caps.ldpc(true) ? 1u : 0u;
+  req.wvht_vht = caps.vht ? 1u : 0u;
 
-  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true)) {
+  // The first update can replace firmware state even if its response fails.
+  // Preserve the old peer through admission preflight, then retire it before send.
+  _peers[wcid] = {};
+  uint32_t status = 0;
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true,
+                    sta_cmd_timeout_ms, &status) || status != 0) {
     log("WARNING: peer STA_REC_UPDATE failed for wcid=" + std::to_string(wcid) + " peer=" +
         mac_str(mac));
     return false;
   }
 
-  /* Follow-up STA_REC_UPDATE: program Connac2 PHY + HE + HE_V2 + RA + STATE
-   * (80 MHz 2SS MCS 0-11, LDPC, A-MSDU in A-MPDU) so firmware RA can ramp to HE80 2SS. */
+  /* Disabled HE records also clear capabilities left behind by a reused WCID.
+   * Firmware rate control receives only modes the current peer announces. */
   {
-    constexpr size_t kPhyBytes = 12, kHeBytes = 28, kHeV2Bytes = 28, kRaBytes = 16, kStateBytes = 12;
-    uint8_t ext[8 + kPhyBytes + kHeBytes + kHeV2Bytes + kRaBytes + kStateBytes]{};
-    ext[0] = 0; /* bss_idx */
-    ext[1] = wcid;
-    ext[2] = 5; /* tlv_num */
-    ext[4] = 1; /* is_tlv_append */
-    ext[5] = 0; /* muar_idx */
-
-    auto put16 = [](uint8_t *p, uint16_t v) {
-      p[0] = static_cast<uint8_t>(v & 0xffu);
-      p[1] = static_cast<uint8_t>(v >> 8);
-    };
-    auto put32 = [](uint8_t *p, uint32_t v) {
-      p[0] = static_cast<uint8_t>(v & 0xffu);
-      p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
-      p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
-      p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
-    };
-
-    uint8_t *phy = ext + 8;
-    put16(phy, 0x15); /* STA_REC_PHY */
-    put16(phy + 2, kPhyBytes);
-    put16(phy + 4, 0x0540);
-    phy[6] = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6); /* OFDM | HT | VHT | HE */
-    phy[7] = uses_64k_ht_ampdu() ? 0x1fu : 0x1du; /* HT AMPDU: 64 or 16 KiB, 16 us fallback */
-
-    uint8_t *he = phy + kPhyBytes;
-    put16(he, 0x0e); /* STA_REC_HE */
-    put16(he + 2, kHeBytes);
-    put32(he + 4, (1u << 6) | (1u << 4)); /* LDPC | A-MSDU in A-MPDU */
-    he[10] = 2; /* 80 MHz directly */
-    he[18] = 2; /* 16 us nominal packet padding */
-    put16(he + 20, 0xfffau); /* 2SS MCS 0-11 */
-
-    uint8_t *he_v2 = he + kHeBytes;
-    put16(he_v2, 0x19); /* STA_REC_HE_V2 */
-    put16(he_v2 + 2, kHeV2Bytes);
-    he_v2[8] = 0x40; /* A-MSDU in A-MPDU */
-    he_v2[10] = 0x04; /* 5 GHz 40/80 MHz */
-    he_v2[11] = 0x20; /* LDPC */
-    he_v2[21] = 2;
-    put16(he_v2 + 22, 0xfffau); /* 2SS MCS 0-11 */
-
-    uint8_t *ra = he_v2 + kHeV2Bytes;
-    put16(ra, 0x01); /* STA_REC_RA */
-    put16(ra + 2, kRaBytes);
-    put16(ra + 4, 0x3fc0); /* 5 GHz OFDM legacy rates */
-    ra[6] = 0xff; /* HT MCS 0-7 */
-    ra[7] = 0xff; /* HT MCS 8-15 (2SS) */
-
-    uint8_t *st = ra + kRaBytes;
-    put16(st, 0x07); /* STA_REC_STATE */
-    put16(st + 2, kStateBytes);
-    st[8] = 2; /* Associated */
-    st[9] = 2 | (1u << 4); /* 80 MHz | 2SS */
-
-    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext, sizeof(ext), true)) {
+    const auto ext = build_peer_phy_update(wcid, caps, awdl_peer_bw(caps), ht_ampdu);
+    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext.data(), ext.size(), true,
+                      sta_cmd_timeout_ms, &status) || status != 0) {
       log("WARNING: peer HE/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
+      return false;
     }
   }
   return true;
 }
 
+std::array<uint8_t, 68> MtkDevice::build_peer_rate_update(
+    uint8_t wcid, const AwdlPeerCaps &caps, uint8_t ht_ampdu) {
+  // Update only HT/VHT capabilities. WTBL_SET preserves admission counters
+  // and BA windows, and omitting BASIC avoids EXTRA_INFO_NEW on a live peer.
+  std::array<uint8_t, 68> msg{};
+  msg[1] = wcid;
+  put_le<uint16_t>(msg.data(), 2, 3);
+  msg[4] = 1;
+  uint8_t *ht = msg.data() + 8;
+  put_le<uint16_t>(ht, 0, STA_REC_HT);
+  put_le<uint16_t>(ht, 2, 8);
+  put_le<uint16_t>(ht, 4, caps.ht ? caps.ht_cap : 0);
+  uint8_t *vht = ht + 8;
+  put_le<uint16_t>(vht, 0, STA_REC_VHT);
+  put_le<uint16_t>(vht, 2, 16);
+  put_le<uint32_t>(vht, 4, caps.vht ? caps.vht_cap & ~3u : 0);
+  put_le<uint16_t>(vht, 8, caps.vht_rx_mcs);
+  put_le<uint16_t>(vht, 10, caps.vht_tx_mcs);
+  uint8_t *wtbl = vht + 16;
+  put_le<uint16_t>(wtbl, 0, STA_REC_WTBL);
+  put_le<uint16_t>(wtbl, 2, 36);
+  wtbl[4] = wcid;
+  wtbl[5] = WTBL_SET;
+  put_le<uint16_t>(wtbl, 6, 2);
+  uint8_t *wht = wtbl + 12;
+  put_le<uint16_t>(wht, 0, WTBL_HT);
+  put_le<uint16_t>(wht, 2, 12);
+  wht[4] = caps.ht;
+  wht[5] = caps.ht && caps.ldpc(false);
+  wht[6] = std::max<uint8_t>(ht_ampdu & 3u, caps.vht ? (caps.vht_cap >> 23) & 7u : 0u);
+  wht[7] = ht_ampdu >> 2;
+  uint8_t *wvht = wht + 12;
+  put_le<uint16_t>(wvht, 0, WTBL_VHT);
+  put_le<uint16_t>(wvht, 2, 12);
+  wvht[4] = caps.vht && caps.ldpc(true);
+  wvht[6] = caps.vht;
+  return msg;
+}
+
+bool MtkDevice::update_peer_phy(uint8_t wcid) {
+  if (!peer_phy_update_due(wcid, now_ms())) return false;
+  auto &peer = _peers[wcid];
+  const auto caps = awdl_peer_caps(peer.mac.data());
+  const uint8_t bandwidth = awdl_peer_bw(caps);
+  const uint8_t ampdu = caps.ht_ampdu(uses_64k_ht_ampdu());
+  const auto rates = build_peer_rate_update(wcid, caps, ampdu);
+  const auto phy = build_peer_phy_update(wcid, caps, bandwidth, ampdu);
+  peer.phy_dirty = true;
+  ++peer.phy_attempts;
+  uint32_t status = 0;
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, rates.data(), rates.size(), true,
+                    sta_cmd_timeout_ms, &status) || status != 0 ||
+      !mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, phy.data(), phy.size(), true,
+                    sta_cmd_timeout_ms, &status) || status != 0) {
+    peer.phy_retry_ms = now_ms() + (1000u << (peer.phy_attempts - 1u));
+    if (peer.phy_attempts == kPeerPhyMaxAttempts)
+      log("peer PHY update failed three times for wcid=" + std::to_string(wcid) +
+          "; retaining BA with fixed rates until capabilities change");
+    return false;
+  }
+  peer.caps = caps;
+  peer.programmed_bw = bandwidth;
+  peer.phy_dirty = false;
+  peer.phy_attempts = 0;
+  peer.phy_retry_ms = 0;
+  peer.long_amsdu = false;
+  peer.long_amsdu_ask_ms = 0;
+  return true;
+}
+
+bool MtkDevice::peer_phy_update_due(uint8_t wcid, uint64_t now) const {
+  if (wcid == 0 || wcid >= kApWcid) return false;
+  const auto &peer = _peers[wcid];
+  if (!peer.in_use || peer_phy_matches(peer) || peer.phy_attempts >= kPeerPhyMaxAttempts ||
+      now < peer.phy_retry_ms) return false;
+  // Only this peer's MPDUs depend on the rate table being updated.
+  return std::none_of(_tx_ba_tokens.begin(), _tx_ba_tokens.end(), [=](const TxTokenSlot &slot) {
+    return slot.in_flight && slot.wcid == wcid;
+  });
+}
+
+void MtkDevice::flush_peer_phy_updates() {
+  if (!_dma_running) return;
+  const uint64_t now = now_ms();
+  for (uint8_t wcid = 1; wcid < kApWcid; ++wcid) {
+    if (!peer_phy_update_due(wcid, now)) continue;
+    // MCU commands can drain more RX frames. Apply one update only after the
+    // outer RX loops have finished, with a bounded retry after partial failure.
+    (void)update_peer_phy(wcid);
+    break;
+  }
+}
+
 int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
   const int existing = find_peer_wcid(mac);
-  if (existing > 0) return existing;
-
+  const auto active = [](const auto &tids) { return std::find(tids.begin(), tids.end(), true) != tids.end(); };
   uint8_t chosen = 0;
-  uint64_t oldest_ts = ~0ULL;
-  for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
-    if (!_peers[wcid].in_use) {
-      chosen = wcid;
-      break;
-    }
-    if (_peers[wcid].last_used_ms < oldest_ts) {
-      oldest_ts = _peers[wcid].last_used_ms;
-      chosen = wcid;
+  if (existing > 0) {
+    // A later MIF may refine the PHY. A fresh registration resets WTBL,
+    // so keep live BA sessions intact and use bounded fixed rates meanwhile.
+    const auto &peer = _peers[existing];
+    if (peer_phy_matches(peer) || active(peer.rx_ba_active) || active(peer.tx_ba_active))
+      return existing;
+    chosen = static_cast<uint8_t>(existing);
+  } else {
+    for (uint8_t wcid = 1; wcid < kApWcid; ++wcid) {
+      const auto &candidate = _peers[wcid];
+      if (!candidate.in_use) { chosen = wcid; break; }
+      if (active(candidate.rx_ba_active) || active(candidate.tx_ba_active)) continue;
+      if (!chosen || candidate.last_used_ms < _peers[chosen].last_used_ms) chosen = wcid;
     }
   }
   if (chosen == 0 || chosen >= kApWcid) return -1;
 
+  auto &peer = _peers[chosen];
   if (!mcu_register_peer(chosen, mac)) return -1;
 
-  _peers[chosen].in_use = true;
-  std::memcpy(_peers[chosen].mac.data(), mac, 6);
-  _peers[chosen].tx_ba_active.fill(false);
-  _peers[chosen].tx_ba_amsdu.fill(false);
-  _peers[chosen].rx_ba_active.fill(false);
-  _peers[chosen].long_amsdu = false;
-  _peers[chosen].long_amsdu_ask_ms = 0;
-  _peers[chosen].long_guard = {};
-  _peers[chosen].last_used_ms = now_ms();
+  peer.in_use = true;
+  std::memcpy(peer.mac.data(), mac, 6);
+  peer.caps = awdl_peer_caps(mac);
+  peer.programmed_bw = awdl_peer_bw(peer.caps);
+  peer.last_used_ms = now_ms();
   log("registered AWDL peer wcid=" + std::to_string(chosen) + " mac=" + mac_str(mac));
   return chosen;
 }
@@ -2474,6 +2861,8 @@ int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
 /* The peer is registered with the 3895-byte MPDUs every VHT station takes: its own limit may
  * not be known then. */
 bool MtkDevice::mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu) {
+  if (wcid == 0 || wcid >= kApWcid || !_peers[wcid].in_use || !_peers[wcid].caps.vht) return false;
+  const auto &caps = _peers[wcid].caps;
 #pragma pack(push, 1)
   struct {
     uint8_t bss_idx;
@@ -2498,9 +2887,9 @@ bool MtkDevice::mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu) {
   req.is_tlv_append = 1;
   req.tag = STA_REC_VHT;
   req.len = 16;
-  req.vht_cap = kPeerVhtCap | (max_mpdu >= 11454u ? 2u : max_mpdu >= 7991u ? 1u : 0u);
-  req.rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
-  req.tx_mcs_map = 0xfffau;
+  req.vht_cap = (caps.vht_cap & ~3u) | (max_mpdu >= 11454u ? 2u : max_mpdu >= 7991u ? 1u : 0u);
+  req.rx_mcs_map = caps.vht_rx_mcs;
+  req.tx_mcs_map = caps.vht_tx_mcs;
   uint32_t status = 0;
   return mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true, sta_cmd_timeout_ms,
                       &status) &&
@@ -2515,6 +2904,10 @@ bool MtkDevice::use_long_tx_amsdu(const uint8_t mac[6], uint16_t max_mpdu) {
   const int wcid = find_peer_wcid(mac);
   if (wcid <= 0) return false;
   PeerEntry &p = _peers[wcid];
+  if (!peer_rate_ready(p) || !p.caps.vht) return false;
+  const auto limit = p.caps.vht_cap & 3u;
+  if (limit != 1 && limit != 2) return false;
+  if (limit == 1) max_mpdu = kLongAmsduMpdu;
   if (!p.long_amsdu && now_ms() >= p.long_amsdu_ask_ms) {
     p.long_amsdu_ask_ms = now_ms() + 30000;
     p.long_amsdu = mcu_set_peer_max_mpdu(static_cast<uint8_t>(wcid), max_mpdu);
@@ -3197,8 +3590,10 @@ void MtkDevice::kick_tx() {
   }
 }
 
-bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &params, bool kick) {
+bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &requested, bool kick) {
   if (!_dma_running || !frame || len < 16) return false;
+  const TxParams params = (frame[0] & 0x0cu) == 0x08u && !(frame[4] & 1u)
+                              ? peer_tx_params(frame + 4, requested) : requested;
   if (len > (_long_tx_amsdu ? kLongAmsduBytes : static_cast<size_t>(MT_TXD_LEN_MASK))) return false;
 
   /* Check TX ring space before snooping BA management frames so a full ring
@@ -3226,12 +3621,12 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
   bool use_fw_ra = false;
   if (is_qos_data && !multicast && !no_ack) {
     if (uses_infra_tx_ba()) {
-      /* Firmware RA (HE80/VHT80 2SS) once the peer agreed to a Block Ack session. */
+      /* Firmware RA only while the programmed PHY matches the peer. */
       const int peer_wcid = find_peer_wcid(frame + 4);
       if (peer_wcid > 0 && _peers[peer_wcid].tx_ba_active[tid]) {
         wlan_idx = static_cast<uint32_t>(peer_wcid);
-        use_fw_ra = true;
-        use_tx_ba = true;
+        use_fw_ra = peer_rate_ready(_peers[peer_wcid]);
+        use_tx_ba = use_fw_ra;
       }
     } else {
       /* Fallback for non-INFRA Connac2 chip IDs: register the peer on its first
@@ -3240,8 +3635,8 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
       const int peer_wcid = get_or_add_peer_wcid(frame + 4);
       if (peer_wcid > 0) {
         wlan_idx = static_cast<uint32_t>(peer_wcid);
-        use_fw_ra = true;
-        use_tx_ba = _peers[peer_wcid].tx_ba_active[tid];
+        use_fw_ra = peer_rate_ready(_peers[peer_wcid]);
+        use_tx_ba = use_fw_ra && _peers[peer_wcid].tx_ba_active[tid];
       }
     }
   }
@@ -3267,6 +3662,7 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
     }
     if (!found) return false;
     _tx_ba_tokens[ba_slot].in_flight = true;
+    _tx_ba_tokens[ba_slot].wcid = static_cast<uint8_t>(wlan_idx);
     _tx_ba_tokens[ba_slot].ts_ms = now_ms();
     _tx_ba_tokens[ba_slot].long_amsdu_wcid =
         (len > kPairAmsduBytes && wlan_idx < MT792X_WTBL_RESERVED)
@@ -3307,15 +3703,15 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
             field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
             (no_ack ? MT_TXD3_NO_ACK : 0u);
   if (use_fw_ra) {
-    /* Let Connac2 firmware RA select HE80/VHT80 2SS MCS with automatic fallback. */
+    /* Firmware RA is bounded by this peer's STA/WTBL capabilities. */
     txwi[6] = 0;
   } else if (params.is_vht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+    txwi[6] = MT_TXD6_FIXED_BW | (current_peer_caps(frame + 4).ldpc(true) ? MT_TXD6_LDPC : 0u) |
               field_prep(MT_TXD6_BW, params.bw) |
               field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
               field_prep(MT_TXD6_TX_RATE, vht_rate_val(params.mcs, params.nss));
   } else if (params.is_ht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+    txwi[6] = MT_TXD6_FIXED_BW | (current_peer_caps(frame + 4).ldpc(false) ? MT_TXD6_LDPC : 0u) |
               field_prep(MT_TXD6_BW, params.bw) |
               field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
               field_prep(MT_TXD6_TX_RATE, ht_rate_val(params.mcs));
@@ -3525,6 +3921,7 @@ void MtkDevice::handle_tx_free(const uint8_t *data, size_t len) { /* mt7921_mac_
       const size_t slot = static_cast<size_t>(msdu - kTxBaTokenBase);
       if (_tx_ba_tokens[slot].in_flight) {
         _tx_ba_tokens[slot].in_flight = false;
+        _tx_ba_tokens[slot].wcid = 0;
         const uint8_t wcid = _tx_ba_tokens[slot].long_amsdu_wcid;
         _tx_ba_tokens[slot].long_amsdu_wcid = 0;
         if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;
@@ -3542,6 +3939,7 @@ void MtkDevice::reap_tx_tokens(uint64_t now) {
   for (auto &slot : _tx_ba_tokens) {
     if (slot.in_flight && now >= slot.ts_ms && (now - slot.ts_ms) >= kTxTokenTimeoutMs) {
       slot.in_flight = false;
+      slot.wcid = 0;
       const uint8_t wcid = slot.long_amsdu_wcid;
       slot.long_amsdu_wcid = 0;
       if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;
@@ -3618,6 +4016,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
   drain_rx(_rx_data);
   /* Execute deferred RX-snooped BA MCU updates after all drain_rx() loops finish so
    * mcu_wait_response() never re-entrantly mutates RX ring state underneath drain_rx(). */
+  flush_peer_phy_updates();
   flush_pending_ba_ops();
   const uint64_t now = now_ms();
   reap_tx_tokens(now);
@@ -3628,7 +4027,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
   return count;
 }
 
-bool MtkDevice::close() {
+bool MtkDevice::close(bool suspend) {
   bool clean = true;
   if ((_dma_running || _rings_ready) && _proxy.is_open()) {
     // After sleep the chip can lose the L1 mapping even though this process
@@ -3647,26 +4046,41 @@ bool MtkDevice::close() {
           " MDP_DCR0=" + hex32(rr(MT_MDP_DCR0)));
     }
     std::string err;
+    log_power_state("shutdown before DMA");
     /* Nothing to halt on a card that left the bus, and no more register writes to it (#338). */
     if (off_bus()) {
       log(kOffBus);
-      _proxy.set_close_ops({});
+      clear_close_ops();
+      clean = false;
+    } else if (proxy_error(err)) {
+      log("shutdown: " + err);
       clean = false;
     } else {
       /* Stop WFDMA (including full WFDMA logic reset) and wait for TX/RX_DMA_BUSY == 0
        * BEFORE resetting WFSYS and BEFORE DmaPool32 frees any AWE physical pages (#72). */
-      const bool dma_idle = dma_disable(true, err);
-      if (!dma_idle) log("shutdown: " + err);
+      const bool dma_idle = dma_disable(!suspend, err);
+      if (!dma_idle) {
+        log("shutdown: " + err);
+        log("shutdown: DMA stop could not be verified");
+      }
       // Never rely on a cached remap across the WFDMA reset either.
       _l1_base = 0xffffffffu;
-      const bool reset = wfsys_reset(err);
-      if (!reset) log("shutdown: " + err);
-      clean = dma_idle && reset;
-      if (reset) {
-        /* Chip is cleanly halted and back in ROM-ready state; clear crash-only close_ops
-         * so RpEvtFileCleanup does not re-assert WFSYS reset on normal handle close. */
-        _proxy.set_close_ops({});
+      const bool can_reset = log_power_state("shutdown after DMA");
+      const bool attempted_reset = !suspend && dma_idle && can_reset;
+      const bool reset = attempted_reset && wfsys_reset(err);
+      if (!reset && attempted_reset) log("shutdown: " + err);
+      _l1_base = 0xffffffffu;
+      const bool responsive = can_reset && log_power_state(
+          attempted_reset ? "shutdown after WFSYS" : "shutdown without WFSYS");
+      clean = dma_idle && (suspend || reset) && responsive;
+      const bool card_off_bus = !responsive && off_bus();
+      if (reset || (suspend && clean) || card_off_bus) {
+        /* A completed reset, a verified DMA stop for suspend, or verified
+         * off-bus samples make replay unnecessary. Keep emergency operations
+         * armed when DMA or register I/O remains uncertain. */
+        if (!clear_close_ops()) clean = false;
       }
+      if (suspend && clean) log("suspend: DMA stopped; WFSYS reset deferred until resume");
     }
   }
   _dma_running = false;
@@ -3677,6 +4091,7 @@ bool MtkDevice::close() {
   _deferred_rx.clear();
   _pending_ba_ops.clear();
   _peers.fill(PeerEntry{});
+  _peer_caps.clear();
   _pending_addba.fill(PendingAddba{});
   _pending_tx_addba.fill(PendingAddba{});
   _tx_ba_tokens.fill(TxTokenSlot{});

@@ -40,6 +40,9 @@ public:
   const std::string &name() const { return _name; }
   /* Marks the cable plugged in or out, which is what starts Windows' DHCP. */
   bool set_connected(bool up);
+  /* Win32 error of the last failed TAP write / media-status ioctl (0 = none yet). */
+  unsigned long last_error() const { return _last_err.load(std::memory_order_relaxed); }
+  unsigned long last_ctl_error() const { return _last_ctl_err.load(std::memory_order_relaxed); }
   /* Blocks up to `timeout_ms` for one Ethernet frame. Empty on timeout. */
   bool read(std::vector<uint8_t> &frame, unsigned timeout_ms);
   bool write(const uint8_t *frame, size_t len);
@@ -64,7 +67,7 @@ public:
 
 private:
   static constexpr size_t kMaxQueue = 4096;
-  static constexpr size_t kFreePoolMax = 64;
+  static constexpr size_t kFreePoolMax = 512;
   static constexpr unsigned kWriterThreads = 1;
   struct PendingOp {
     OVERLAPPED ov{};
@@ -81,7 +84,8 @@ private:
   void recycle_buf(std::vector<uint8_t> &&buf);
   bool submit_buf(std::vector<uint8_t> &&frame);
   void write_loop(unsigned index);
-  bool write_one(std::vector<uint8_t> &&frame, WriteCtx &ctx);
+  bool write_one(std::vector<uint8_t> &&frame, WriteCtx &ctx,
+                 std::vector<std::vector<uint8_t>> *reclaimed = nullptr);
   void *_handle = nullptr;
   void *_read_event = nullptr;
   bool _read_pending = false;
@@ -100,6 +104,7 @@ private:
   bool _write_stop = false;
   std::atomic<uint64_t> _stat_writes{0}, _stat_total_us{0}, _stat_max_us{0},
       _stat_queued_max{0}, _stat_drops{0}, _stat_failed{0};
+  std::atomic<unsigned long> _last_err{0}, _last_ctl_err{0};
 };
 
 

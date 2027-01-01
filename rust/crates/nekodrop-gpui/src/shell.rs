@@ -98,7 +98,7 @@ pub(super) fn snapshot(s: &Settings, state: &Snapshot) -> ShellUiSnapshot {
         ..Default::default()
     }
 }
-fn open_anchor(cx: &mut App) -> Result<WindowHandle<Anchor>, String> {
+fn open_anchor(cx: &mut App) -> Task<gpui::Result<WindowHandle<Anchor>>> {
     let bounds = Bounds::centered(None, size(px(4.), px(4.)), cx);
     cx.open_window(
         WindowOptions {
@@ -116,17 +116,17 @@ fn open_anchor(cx: &mut App) -> Result<WindowHandle<Anchor>, String> {
             }
             cx.new(|_| Anchor)
         },
-    ).map_err(|e| e.to_string())
+    )
 }
 
 pub fn start(
-    base: &Ui,
+    base: &mut Ui,
     cx: &mut App,
     tx: mpsc::Sender<E>,
     rx: mpsc::Receiver<E>,
-) -> Result<(), String> {
+) -> Result<Option<Task<Result<(), String>>>, String> {
     let Some(l) = base.live.clone() else {
-        return Ok(());
+        return Ok(None);
     };
     let path = AppPaths::discover().map_err(|e| e.to_string())?.settings;
     let repo = SettingsRepository(path);
@@ -144,6 +144,7 @@ pub fn start(
         shell_reg::register_shell(settings.start_with_windows, L::code(), &L::t("verb"));
         shell_reg::register_identity();
     }
+    let events = tx.clone();
     let host = NativeHost::start_with_menu(
         settings.clone(),
         snapshot(&settings, &base.state),
@@ -152,14 +153,20 @@ pub fn start(
         },
         true,
     )?;
-    if let Err(e) = open_anchor(cx) {
-        host.stop();
-        return Err(e);
-    }
+    base.shell_events = Some(events);
+    let anchor = open_anchor(cx);
     let ui = base.clone();
-    cx.spawn(async move |cx| drive(cx, ui, l, settings, repo, host, rx).await)
-        .detach();
-    Ok(())
+    Ok(Some(cx.spawn(async move |cx| {
+        // The anchor only keeps the process alive after closing the last
+        // window. Even without it, keep the native host and live UI working.
+        let ready = anchor.await.map(|_| ()).map_err(|e| format!("Could not initialize the tray: {e}"));
+        cx.update(move |cx| {
+            cx.spawn(async move |cx| {
+                drive(cx, ui, l, settings, repo, host, rx).await;
+            }).detach();
+        });
+        ready
+    })))
 }
 // The settings editor shares the Main window. It must not count as a
 // discovery panel just because the host HWND is open or has focus.
@@ -214,6 +221,7 @@ async fn drive(
     let mut prompt=None;
     let mut foreground = false;
     let mut main_was_open = false;
+    let mut login: Option<(usize,Instant,u64)>=None;
     let mut main_closed = None;
     let mut panels: Vec<(AnyWindowHandle, isize)> = Vec::new();
     loop {
@@ -257,6 +265,26 @@ async fn drive(
                 let _ = cx.update(|cx| cx.refresh_windows());
             }
             let _=cx.update(|cx|plugin_views::sync_prompt(&mut prompt,state.plugin_dialog.as_ref(),&l,cx));
+            if ui.state.control_page.0 != state.control_page.0 {
+                login=None;
+                match state.control_page.1.as_str() {
+                    kind @ ("apple_login"|"xiaomi_login")=>{
+                        let i=if kind=="apple_login" {2}else{3};
+                        login=Some((i,Instant::now(),state.control_page.0));
+                        open=Some(Page::Settings);
+                        tab=Some(i);
+                    }
+                    "home" => open=Some(Main),
+                    "send" => open=Some(Send),
+                    "wifi" => open=Some(Wifi),
+                    "history" => open=Some(History),
+                    page => {
+                        tab=["general","network","account","sharing","plugins","store","adapter","updates","assistant"]
+                            .iter().position(|&p|p==page);
+                        if tab.is_some() { open=Some(Page::Settings); }
+                    }
+                }
+            }
             ui.apply(state);
         }
         while let Ok(e) = rx.try_recv() {
@@ -294,10 +322,9 @@ async fn drive(
  E::DragFloatCancelDevice(id)=>l.send(Action::Transfer("arm_or_cancel_transfer",json!({"deviceId":id}))),
  E::DragFloatSend{items,target_ids}=>{
  if target_ids.is_empty() {
-     // Without a chosen device a drop goes on in the same send window as the
-     // Explorer menu. A pinned panel keeps collecting files in place.
-     if items.is_empty() || !settings.drag_float_pinned { open=Some(Send) }
-     if !items.is_empty() { ui.stage_files(items) }
+     // Keep dropped files on the native card. Only the explicit open
+     // command (empty payload) switches to the full send window.
+     if items.is_empty() { open=Some(Send) } else { ui.stage_files(items) }
  }
  else if linked::is_group_drop(&ui.state.links,&ui.state.raw_peers,&target_ids){
      ui.float_links(&target_ids,items);
@@ -346,11 +373,10 @@ async fn drive(
                 .collect();
             true
         });
-        if moved.unwrap_or(false) {
+        if moved {
             host.update(settings.clone(), with_panels(snapshot(&settings, &ui.state), &panels));
         }
-        if cx
-            .update(|cx| {
+        cx.update(|cx| {
                 let main = cx
                     .windows()
                     .iter()
@@ -409,6 +435,23 @@ async fn drive(
                     if page==Send {ui.links_ui.close();}
                     cx.activate(true)
                 }
+                if let Some((i,at,id))=login {
+                    if at.elapsed()>Duration::from_secs(5) || !ui.state.mcp.write {
+                        l.send(Action::LoginRequest(id, if ui.state.mcp.write { "timeout" } else { "cancelled" }));
+                        login=None;
+                    } else if let Some(h)=main {
+                        let _=h.update(cx,|owner,w,cx|{
+                            if let Some(editor)=owner.nav.editor.as_ref().filter(|_|owner.nav.tab==Some(i)) {
+                                login=None;
+                                editor.update(cx,|pane,cx|{
+                                    if i==2 {pane.open_login(false,false,w,cx)} else {pane.xiaomi_begin(cx)}
+                                    l.send(Action::LoginRequest(id, "dispatched"));
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    }
+                }
                 let now = crate::finder::is_open(cx) || cx
                     .windows()
                     .iter()
@@ -425,12 +468,7 @@ async fn drive(
                     visible = now;
                     l.send(Action::Look(visible || looking, visible))
                 }
-            })
-            .is_err()
-        {
-            host.stop();
-            break;
-        }
+            });
     }
 }
 

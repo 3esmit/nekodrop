@@ -271,7 +271,9 @@ struct Palette {
     line: [f32; 4],
     radius: f32,
     button_radius: f32,
+    popup_radius: f32,
     accent: u32,
+    iris: u32,
     on: u32,
     subtle: u32,
     bg: u32,
@@ -319,6 +321,14 @@ impl Palette {
         };
         let accent = hex(raw("Accent"), bg).unwrap_or(orig);
         let ink = hex(raw("Text"), bg).unwrap_or(choose(INK, 0xffffff));
+        // Eyes glow in the bright form of the accent, which light themes keep
+        // for their dark half.
+        let iris = if dark { accent } else {
+            [&t["dark"]["colors"]["Accent"], &t["dark"]["Accent"], &a["dark"]]
+                .into_iter()
+                .find_map(|v| hex(v, bg))
+                .unwrap_or_else(|| mix(accent, 0xffffff, 0.45))
+        };
         let color = |key: &str, fallback: u32| {
             let v = raw(key);
             if let Some(s) = v.as_str().and_then(|s| s.strip_prefix('@')) {
@@ -380,6 +390,7 @@ impl Palette {
             frame: color("Frame", color("BorderStrong", ink)),
             radius: radius("cardRadius", 11.),
             button_radius: radius("buttonRadius", 7.),
+            popup_radius: radius("popupRadius", 12.),
             failed: color("Failed", if colourful { error } else { text3 }),
             declined: color(
                 "Declined",
@@ -392,6 +403,7 @@ impl Palette {
             asking: color("Asking", accent),
             sending: color("Sending", accent),
             accent,
+            iris,
             on: color("OnAccent", fg),
             bg,
             ink,
@@ -547,8 +559,8 @@ pub fn native(s: &live::Snapshot) -> nekodrop_win_shell::contract::NativeThemeTo
     v.float_card_bg = c(col("FloatCardBg", col("Window", p.bg)));
     v.card_radius = p.radius;
     v.button_radius = p.button_radius;
-    if let Some(radius) = t["geometry"]["popupRadius"].as_f64() {
-        v.popup_radius = radius.clamp(0., 48.) as f32;
+    if t["geometry"]["popupRadius"].as_f64().is_some() {
+        v.popup_radius = p.popup_radius;
     }
     v
 }
@@ -580,11 +592,61 @@ pub fn raw(key: u32) -> u32 {
 pub fn rgb(key: u32) -> Rgba {
     gpui::rgb(raw(key))
 }
+fn luminance(c: u32) -> f32 {
+    [(16, 0.2126), (8, 0.7152), (0, 0.0722)].into_iter().map(|(shift, share)| {
+        let v = ((c >> shift) & 255) as f32 / 255.;
+        share * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }).sum()
+}
+/// Brighten an eye colour until the pupil stands out. A grey accent has no
+/// colour to keep, so those eyes are white.
+fn glow(mut c: u32, pupil: u32) -> u32 {
+    let channels = |c: u32| [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+    let [r, g, b] = channels(c);
+    if r.max(g).max(b) - r.min(g).min(b) < 12 {
+        return 0xffffff;
+    }
+    for _ in 0..80 {
+        if (luminance(c) + 0.05) / (luminance(pupil) + 0.05) >= 5. {
+            break;
+        }
+        c = if channels(c).into_iter().all(|v| v < 250) {
+            channels(c).into_iter().fold(0, |all, v| all << 8 | ((v as f32 * 1.06).ceil() as u32).min(255))
+        } else {
+            mix(c, 0xffffff, 0.04)
+        };
+    }
+    c
+}
+/// Iris and pupil of the wordmark's eyes, and the resting half-width of the
+/// pupil: light letters around it need a wider one.
+pub fn eyes(trouble: bool) -> (u32, u32, f32) {
+    let ink = raw(INK);
+    let light = luminance(ink) > 0.4;
+    let pupil = if light { 0x0b0a12 } else { ink };
+    let iris = if trouble { raw(RED) } else { CURRENT.get().map_or(0x2dd4bf, |p| p.iris) };
+    (glow(iris, pupil), pupil, if light { 15. } else { 10. })
+}
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn eyes_stay_readable_in_every_colour() {
+    let ratio = |a: u32, b: u32| (luminance(a) + 0.05) / (luminance(b) + 0.05);
+    for iris in [0x2dd4bf, 0x4cc2ff, 0x0a84ff, 0xe5383b, 0x000080, 0xc42b1c, 0x111111, 0x7f7f7f] {
+        for pupil in [0x0b0a12, 0x1c1b2e, 0x1b1f3b] {
+            assert!(ratio(glow(iris, pupil), pupil) >= 5., "{iris:06x} on {pupil:06x}");
+        }
+    }
+    assert_eq!(glow(0x2dd4bf, 0x0b0a12), 0x2dd4bf);
+    assert_eq!(glow(0x111111, 0x0b0a12), 0xffffff);
+}
 pub fn mac() -> bool {
     CURRENT.get().is_some_and(|p| p.mac)
 }
 pub fn layout() -> Layout {
     CURRENT.get().map(|p| p.layout).unwrap_or_default()
+}
+pub fn popup_radius() -> f32 {
+    CURRENT.get().map_or(12., |p| p.popup_radius)
 }
 pub fn button_radius() -> f32 {
     CURRENT.get().map_or(6., |p| p.button_radius)
@@ -610,7 +672,7 @@ pub fn card(d: Div) -> Div {
     })
 }
 fn text_width(t: &str, size: f32) -> f32 {
-    let size = size * parts::text_scale();
+    let size = size * parts::text_scale() * super::fonts::arabic_scale(t);
     t.chars()
         .map(|c| if (c as u32) >= 0x2E80 { size } else { 0.55 * size })
         .sum()
@@ -775,9 +837,11 @@ impl Ui {
                 } else {
                     6.
                 };
+            let spoken = if key.is_empty() { system_label.clone() } else { title(t).to_owned() };
             dots = dots.child(click(control, 18000 + i, cx, move |s, _, _| {
                 s.accent = key.clone()
-            }));
+            }).aria_label(format!("{} · {}", L::t("set.accent"), spoken))
+              .aria_toggled(if active { Toggled::True } else { Toggled::False }));
         }
         let dy=y-52.;
         let h=124.+dy;

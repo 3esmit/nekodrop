@@ -16,6 +16,7 @@ mod transfers;
 #[rustfmt::skip]
 #[path="../../nekodrop-desktop/src/desktop/accounts.rs"]
 mod accounts;
+pub(super) mod app_links;
 mod beacon_room;
 mod experiments;
 pub(super) mod race;
@@ -35,6 +36,12 @@ pub(super) fn plugin_cli(args: &[String]) -> Result<i32, String> {
 }
 mod catalog {
     include!("../../nekodrop-desktop/src/desktop/store_shared.rs");
+    impl Catalog {
+        pub(super) fn reviewed_entry(&self, id:&str, digest:&str) -> Option<Value> {
+            let entry=self.packages.iter().find(|e| e.reviewed && e.manifest.id==id && e.sha256==digest)?;
+            Some(json!({"id":id,"sha256":digest,"version":entry.manifest.version,"source":entry.source}))
+        }
+    }
 }
 use nekodrop_core::modules::{Modules, load_enabled_modules};
 use nekodrop_core::updater;
@@ -53,6 +60,22 @@ struct Desktop {
     staged: Mutex<Vec<String>>,
 }
 
+fn append_staged(staged: &mut Vec<String>, files: Vec<String>) {
+    for path in files {
+        if !staged.contains(&path) {
+            staged.push(path);
+        }
+    }
+}
+
+#[test]
+fn dragfloat_appends_files_without_replacing_or_duplicating_previous_drops() {
+    let mut staged = Vec::new();
+    append_staged(&mut staged, vec!["a".into()]);
+    append_staged(&mut staged, vec!["b".into(), "a".into()]);
+    assert_eq!(staged, ["a", "b"]);
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub links: nekodrop_core::linked_devices::Book,
@@ -63,11 +86,15 @@ pub struct Snapshot {
     pub apps: crate::apps::Registry,
     pub race: Value,
     pub mcp: mcp::Status,
+    pub app_links: app_links::View,
+    pub control_page: (u64, String),
+    pub login_request: Option<&'static str>,
     pub bars: Vec<Value>,
     pub peer_menu: Value,
     pub tray_groups: Vec<nekodrop_win_shell::contract::ShellPluginMenuGroup>,
     pub plugin_dialog: Option<Value>,
     pub stored: Option<std::time::Instant>,
+    pub transfer_succeeded: bool,
     pub version: u64,
     pub accent: String,
     pub color_mode: String,
@@ -90,6 +117,7 @@ pub struct Snapshot {
     pub default_dispatch:Value,
     pub hotkey:String,
     pub startup:bool,
+    pub quit_on_home_close: bool,
     pub hotkey_keys:String,
     pub global_hotkey:bool,
     pub name: String,
@@ -198,7 +226,10 @@ pub enum Action {
     LinkedBatch(Vec<Value>),
     App(usize,u64,String,Value),
     Race(Value),
+    AppLink(Option<String>, bool),
+    ForgetApp(String),
     Mcp(bool, bool),
+    LoginRequest(u64, &'static str),
     McpTune(bool),
     McpDuration(usize),
     McpSave(bool),
@@ -407,6 +438,7 @@ pub fn startup_appearance() -> Snapshot {
     if let Ok(paths) = nekodrop_core::persistence::AppPaths::discover() {
         if let Ok(settings) = nekodrop_core::persistence::SettingsRepository(paths.settings.clone()).load() {
             snapshot.apply_appearance(&settings);
+            snapshot.quit_on_home_close = settings.quit_on_home_close;
         }
         if load_enabled_modules(&paths.plugins.with_file_name("modules.json")).has(Modules::THEMES) {
             snapshot.themes = Arc::new(skins::discover(&paths.settings.with_file_name("themes")));
@@ -911,6 +943,162 @@ fn search_lifetime_is_not_receiver_lifetime() {
     assert!(b.should_stop(true, now)); // explicit short discovery
 }
 
+#[derive(Clone, Copy, Default)]
+enum AirActivity {
+    #[default]
+    Idle,
+    Connecting,
+    Offer,
+    Transferring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AirNotice {
+    Panel,
+    Connect,
+    Active(bool),
+    TransferDone,
+}
+
+// Each control pipe owns its activity and panel state. A disconnect and
+// reconnect can both happen between ticks, even with an identical snapshot.
+fn service_reconnected(connection: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+    let connected = connection.borrow_and_update();
+    connected.has_changed() && *connected
+}
+
+// Upgrade or downgrade a connection attempt immediately when /Ask starts or
+// drops. Only a transfer can trigger quick hand-back. Coalesce its final
+// heartbeat so a second touch cannot cancel that hand-back.
+fn air_notice(
+    previous: AirActivity,
+    current: AirActivity,
+    finished: bool,
+    heartbeat: bool,
+    panel: bool,
+) -> Option<AirNotice> {
+    use AirActivity::*;
+    use AirNotice::*;
+    match (previous, current) {
+        (Transferring, Idle) if finished => Some(TransferDone),
+        (Idle, Idle) => (heartbeat && panel).then_some(Panel),
+        (_, Idle) => Some(Active(false)),
+        (Connecting, Connecting) => heartbeat.then_some(Connect),
+        (_, Connecting) => Some(Connect),
+        (Offer | Transferring, Offer | Transferring) => heartbeat.then_some(Active(true)),
+        (_, Offer | Transferring) => Some(Active(true)),
+    }
+}
+
+#[derive(Default)]
+struct AirReporter {
+    reported: AirActivity,
+    retry: Option<(AirActivity, AirNotice)>,
+}
+
+impl AirReporter {
+    fn notice(
+        &self,
+        current: AirActivity,
+        finished: bool,
+        heartbeat: bool,
+        panel: bool,
+    ) -> Option<AirNotice> {
+        // Retry the latest activity, never a stale offer. Completion is an
+        // edge: another protocol may change finished() while the FIFO is full.
+        if let Some((previous, notice)) = self.retry {
+            if matches!((previous, current), (AirActivity::Idle, AirActivity::Idle))
+                && matches!(notice, AirNotice::TransferDone | AirNotice::Active(false))
+            {
+                return Some(notice);
+            }
+            return air_notice(previous, current, finished, true, panel);
+        }
+        air_notice(self.reported, current, finished, heartbeat, panel)
+    }
+
+    fn record(&mut self, current: AirActivity, notice: Option<AirNotice>, queued: bool) {
+        if queued {
+            self.reported = current;
+            self.retry = None;
+        } else {
+            self.retry = notice.map(|n| (current, n));
+        }
+    }
+}
+
+#[test]
+fn a_full_queue_retries_current_air_activity_and_preserves_completion() {
+    use AirActivity::*;
+    use AirNotice::*;
+    let mut air = AirReporter::default();
+    air.record(Connecting, Some(Connect), true);
+    air.record(Offer, Some(Active(true)), false);
+    assert!(matches!(air.reported, Connecting));
+    assert_eq!(air.notice(Offer, false, false, false), Some(Active(true)));
+    assert_eq!(air.notice(Connecting, false, false, false), Some(Connect));
+    air.record(Transferring, Some(Active(true)), false);
+    assert_eq!(air.notice(Idle, true, false, true), Some(TransferDone));
+    air.record(Idle, Some(TransferDone), false);
+    assert_eq!(air.notice(Idle, false, false, true), Some(TransferDone));
+    assert_eq!(air.notice(Offer, false, false, false), Some(Active(true)));
+    air.record(Idle, Some(TransferDone), true);
+    assert_eq!(air.notice(Idle, true, false, true), None);
+    air.record(Transferring, Some(Active(true)), true);
+    air.record(Idle, Some(Active(false)), false);
+    assert_eq!(air.notice(Idle, true, false, false), Some(Active(false)));
+}
+
+#[test]
+fn reconnect_renews_air_activity_once_without_waiting_for_the_heartbeat() {
+    use AirActivity::*;
+    let (tx, mut rx) = tokio::sync::watch::channel(true);
+    assert!(!service_reconnected(&mut rx));
+    tx.send(false).unwrap();
+    assert!(!service_reconnected(&mut rx));
+    tx.send(true).unwrap();
+    assert!(service_reconnected(&mut rx));
+    for (state, notice) in [
+        (Connecting, AirNotice::Connect),
+        (Offer, AirNotice::Active(true)),
+        (Transferring, AirNotice::Active(true)),
+    ] {
+        tx.send(false).unwrap();
+        tx.send(true).unwrap();
+        let refresh = service_reconnected(&mut rx);
+        assert_eq!(
+            air_notice(state, state, false, refresh, false),
+            Some(notice),
+        );
+        assert!(!service_reconnected(&mut rx));
+    }
+}
+
+#[test]
+fn air_touch_distinguishes_offers_transfers_and_panel_heartbeats() {
+    use AirActivity::*;
+    use AirNotice::*;
+    assert_eq!(air_notice(Idle, Idle, true, true, false), None);
+    assert_eq!(air_notice(Idle, Idle, true, true, true), Some(Panel));
+    assert_eq!(air_notice(Idle, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Connecting, false, false, true), None);
+    assert_eq!(air_notice(Connecting, Connecting, false, true, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Offer, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Offer, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Transferring, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Transferring, Connecting, false, false, false), Some(Connect));
+    assert_eq!(air_notice(Connecting, Idle, true, true, false), Some(Active(false)));
+    assert_eq!(air_notice(Idle, Offer, false, false, false), Some(Active(true)));
+    assert_eq!(air_notice(Idle, Transferring, false, false, true), Some(Active(true)));
+    assert_eq!(air_notice(Offer, Transferring, false, false, true), None);
+    assert_eq!(air_notice(Transferring, Offer, false, false, false), None);
+    assert_eq!(air_notice(Offer, Offer, false, true, false), Some(Active(true)));
+    assert_eq!(air_notice(Transferring, Transferring, false, true, true), Some(Active(true)));
+    assert_eq!(air_notice(Offer, Idle, true, false, true), Some(Active(false)));
+    assert_eq!(air_notice(Transferring, Idle, false, false, false), Some(Active(false)));
+    assert_eq!(air_notice(Transferring, Idle, true, true, true), Some(TransferDone));
+}
+
 async fn run(
     core: CoreRuntime,
     mut rx: mpsc::UnboundedReceiver<Action>,
@@ -943,6 +1131,8 @@ async fn run(
     });
 
     let mut tr = transfers::Transfers::default();
+    let camera_cache = d.core.paths().settings.with_file_name("cameras-v1.json");
+    tr.cameras = nekodrop_core::cameras::Catalog::load(&camera_cache);
     let mut race = race::Bridge::default();
     let (race_tx,mut race_rx)=mpsc::unbounded_channel();
     let mut identity_dir=nekodrop_core::appleid::AppleIdentity::default_out_dir();
@@ -973,6 +1163,7 @@ async fn run(
     // The public service event is sanitized for plugins. Only the local UI
     // may subscribe to the private SSID, scan and saved-network snapshots.
     let mut station = d.core.service_link().map(|l| l.subscribe_state());
+    let mut connection = d.core.service_link().map(|l| l.subscribe_connection());
     if let Some(rx) = &mut station {
         s.wifi = rx.borrow_and_update().clone().unwrap_or_default();
     } else if d.core.lan_only() {
@@ -1012,7 +1203,7 @@ async fn run(
     }
     let mut yielded = std::collections::HashSet::<String>::new();
     let mut beacon_room = beacon_room::BeaconRoom::default();
-    let mut air_active = false;
+    let mut air_reporter = AirReporter::default();
     let mut mtav1_hold = false;
     let mut requests = tokio::task::JoinSet::new();
     let mut recent = TransferTrace::default();
@@ -1045,7 +1236,10 @@ async fn run(
     let mut feedback = mcp::Access::default();
     let mut access = mcp::Access::default();
     access.init(&d,&mut s.mcp);
+    let mut apps = app_links::Server::new(&d, &mut s.app_links);
+    let mut mcp_io = tokio::task::JoinSet::<mcp::Pending>::new();
     enum Input {
+        Cameras(nekodrop_core::cameras::Catalog),
         Identity(bool,bool,bool),
         Updated(String, Option<updater::Release>),
         Progress(updater::DownloadProgress),
@@ -1087,17 +1281,54 @@ async fn run(
                      }));
                      continue;
                  },
+                 Some(job)=mcp_io.join_next(), if !mcp_io.is_empty()=>{
+                     dirty=true;
+                     if let Some(action)=job.ok().and_then(|job|access.finish_io(job,&mut s)){
+                         Input::Command(Some(action))
+                     } else { continue; }
+                 }
+                 Some(call)=apps.next()=>{
+                     dirty=true;
+                     let wake=apps.handle(call,&d,&mut s,&mut tr,race.active());
+                     if wake && !tr.is_looking() {
+                         tr.look(&d.core,true);
+                         radio.look(true);
+                         if !browse.panel {browse.stop_at.get_or_insert(std::time::Instant::now());}
+                         if let Some(link)=d.core.service_link(){link.wake().await;}
+                     }
+                     continue;
+                 }
                  call=access.next()=>{
-                    if let Some(call)=call { access.answer(call,&mut s,&d,&recent,!tr.finished(),&events); }
-                    else { access.revoke(&d,&mut s.mcp);access.configure(&mut s.mcp,false,false);s.mcp.failed=true; }
-                    dirty=true;
-                    continue;
+                    if let Some(call)=call {
+                        if let Some(tool)=call.0["name"].as_str().and_then(nekodrop_mcp::controls::find) {
+                            dirty=true;
+                            if let Some(action)=access.control(tool,call,&mut s,&d,&mut tr,&mut mcp_io) {
+                                Input::Command(Some(action))
+                            } else {continue;}
+                        } else {
+                            access.answer(call,&mut s,&d,&recent,!tr.finished(),&events);
+                            dirty=true;
+                            continue;
+                        }
+                    }
+                    else { access.revoke(&d,&mut s.mcp);access.configure(&mut s.mcp,false,false);s.mcp.failed=true; dirty=true; continue; }
                  }
                  cmd=rx.recv()=>Input::Command(cmd),
                  Some(msg)=race_rx.recv()=>Input::Command(Some(Action::Race(msg))),
                  Some(event)=identity_rx.recv()=>event,
                  Some(event)=updates.recv()=>event,
-                 _=timer.tick()=>{if !settings.check_updates||updating||pending.is_some(){continue} Input::Command(Some(Action::BackgroundCheck))},
+                 _=timer.tick()=>{
+                     if !settings.check_updates || updating { continue }
+                     let tx = results.clone();
+                     let path = camera_cache.clone();
+                     requests.spawn(async move {
+                         if let Some(names) = nekodrop_core::cameras::Catalog::refresh(&path).await {
+                             let _ = tx.send(Input::Cameras(names));
+                         }
+                     });
+                     if pending.is_some() { continue }
+                     Input::Command(Some(Action::BackgroundCheck))
+                 },
                  ev=events.recv()=>Input::Frame(ev),
                  _=tick.tick()=>Input::Tick,
         Some(sig)=radio.events.recv()=>Input::Radio(sig),
@@ -1106,9 +1337,17 @@ async fn run(
             recent.record(v);
             feedback.observe(v);
             engine_log.record(v);
-            if s.mcp.enabled{access.observe(v);}
+            if s.mcp.enabled {
+                access.observe(v);
+                access.record_test_event(v);
+            }
         }
+        let mut heartbeat = false;
         match input {
+            Input::Cameras(names) => {
+                tr.cameras = names;
+                dirty = true;
+            }
             Input::Identity(automatic,changed,pending)=>{
                 identity_dir=nekodrop_core::appleid::AppleIdentity::default_out_dir();
                 let now=std::time::Instant::now();
@@ -1173,6 +1412,17 @@ async fn run(
                             race.fail(&d,&mut s,e);
                         }
                     }
+                    Action::LoginRequest(id, status)=>{
+                        if s.control_page.0 == id { s.login_request = Some(status); }
+                    }
+                    Action::ForgetApp(path)=>{
+                        s.app_links.apps.retain(|(p,_)|p!=&path);
+                        let enabled=s.app_links.enabled;
+                        apps.change(&mut s.app_links,None,enabled);
+                    }
+                    Action::AppLink(path,on)=>{
+                        apps.change(&mut s.app_links,path,on);
+                    }
                     Action::Mcp(on,write)=>{
                         access.set_access(&d,&mut s.mcp,on,write);
                     }
@@ -1193,7 +1443,11 @@ async fn run(
                     }
                     Action::Request("hardware_options",args,tx)=>{
                         let result=(||->Reply{
-                            for command in args.as_array().ok_or_else(|| L::t("set.card.missingOptions"))? {
+                            let commands = args.as_array().ok_or_else(|| L::t("set.card.missingOptions"))?;
+                            if d.core.lan_only() && !commands.is_empty() {
+                                return Err(L::t("lan.noAir"));
+                            }
+                            for command in commands {
                                 if command["do"]=="experiment-transfer"{
                                     access.experiment(&d,&s.wifi,command,!tr.finished()).map_err(|_|L::t("mcp.invalid"))?;
                                     continue
@@ -1449,12 +1703,7 @@ async fn run(
                         if files.is_empty() {
                             s.error = L::t("clip.nothingToSend")
                         } else {
-                            let mut staged = d.staged.lock().unwrap();
-                            for path in files {
-                                if !staged.contains(&path) {
-                                    staged.push(path)
-                                }
-                            }
+                            append_staged(&mut d.staged.lock().unwrap(), files);
                         }
                     }
                     Action::Feedback(reply) => {
@@ -1654,6 +1903,10 @@ async fn run(
                         tr.air_stopped();
                         dirty = true;
                     }
+                    "protocol.stopped" if v["protocol"] == "xiaomi-lyra" => {
+                        tr.clear_worker("xiaomi-lyra");
+                        dirty = true;
+                    }
                     "protocol.stopped" if v["protocol"] == "mtav1" => {
                         tr.clear_mtav1_holds();
                         dirty = true;
@@ -1671,19 +1924,14 @@ async fn run(
                             beacon_room.event(&v["data"], std::time::Instant::now());
                             dirty = true;
                         }
-                        // An offer is already activity. Cancel a pending on-demand
-                        // hand-back before waiting for a decision or an upload.
-                        if v["protocol"] == "airdrop" && (v["data"]["event"] == "asked"
-                            || v["data"]["event"] == "send" && v["data"]["state"] == "asking")
-                        {
-                            if let Some(link) = d.core.service_link() { link.touch().await; }
-                        }
                         if race.active() {
                             if let Err(e)=race.observe(&d,&mut s,&tr,&v,&race_tx){race.fail(&d,&mut s,e);}
                         }
                         if let Err(e) = tr.event(&d.core, &v) {
                             s.error = e
                         }
+                        apps.refresh(&mut tr);
+                        s.transfer_succeeded = tr.transfer_succeeded;
                         if modules.has(Modules::XIAOMI) {
                             crate::xiaomi_share::pairing_ready(&v);
                         }
@@ -1796,7 +2044,9 @@ async fn run(
                     s.download = None;
                     dirty = true;
                 }
-                if browse.should_stop(tr.finished(), std::time::Instant::now()) {
+                apps.refresh(&mut tr);
+                dirty |= apps.check_listener(&mut s.app_links);
+                if !apps.browsing() && browse.should_stop(tr.finished(), std::time::Instant::now()) {
                     tr.look(&d.core, false);
                     radio.look(false);
                     dirty = true;
@@ -1878,16 +2128,18 @@ async fn run(
                     dirty |= s.protocols != protocols;
                     s.protocols = protocols;
                     s.online = !s.protocols.is_empty();
-                    if counter % 250 == 1 && (browse.panel || tr.has_air_work()) {
-                        if let Some(link) = d.core.service_link() {
-                            link.touch().await;
-                        }
-                    }
+                    heartbeat = counter % 250 == 1;
                 }
                 if history {
                     s.history = Arc::new(d.core.history());
                     history = false;
                     dirty = true
+                }
+                // Skip the transfer scans on an otherwise idle 40 ms tick.
+                if !dirty && !heartbeat && air_reporter.retry.is_none()
+                    && !connection.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(false))
+                {
+                    continue;
                 }
                 if dirty {
                     {
@@ -1924,6 +2176,7 @@ async fn run(
                     s.default_dispatch=tr.auto_status.clone();
                     s.hotkey=if settings.hotkey{settings.hotkey_keys.clone()}else{String::new()};
                     s.startup=settings.start_with_windows;
+                    s.quit_on_home_close = settings.quit_on_home_close;
                     s.hotkey_keys=settings.hotkey_keys.clone();
                     s.global_hotkey=settings.hotkey;
                     s.folder = settings
@@ -1998,8 +2251,38 @@ async fn run(
                 }
             }
         }
+        let (air, mta_busy) = tr.radio_activity();
+        let reconnected = connection.as_mut().is_some_and(service_reconnected);
+        let link = d.core.service_link().filter(|l| l.is_connected());
+        if reconnected || link.is_none() {
+            // A new pipe owns no lease. Don't retry an old transfer-done.
+            air_reporter = AirReporter::default();
+        }
+        if let Some(link) = link {
+            let current = if air {
+                AirActivity::Transferring
+            } else if tr.has_air_offer() {
+                AirActivity::Offer
+            } else if tr.has_air_work() {
+                AirActivity::Connecting
+            } else {
+                AirActivity::Idle
+            };
+            let notice =
+                air_reporter.notice(current, tr.finished(), heartbeat || reconnected, browse.panel);
+            let queued = match notice {
+                Some(AirNotice::Panel) => link.touch().await,
+                Some(AirNotice::Connect) => link.touch_airdrop_connecting().await,
+                Some(AirNotice::Active(active)) => link.touch_airdrop(active).await,
+                Some(AirNotice::TransferDone) => link.transfer_done().await,
+                None => true,
+            };
+            air_reporter.record(current, notice, queued);
+            if reconnected && browse.panel {
+                link.set_panel_visible(true).await;
+            }
+        }
         if dirty {
-            let (air, mta_busy) = tr.radio_activity();
             let mtav1_busy = tr.mtav1_busy();
             let quiet = air || beacon_room.wanted();
             radio.yield_ble(quiet);
@@ -2017,12 +2300,7 @@ async fn run(
                 if mtav1_busy != mtav1_hold && link.hold_radio(mtav1_busy) {
                     mtav1_hold = mtav1_busy;
                 }
-                if air != air_active {
-                    if air { link.touch().await; }
-                    else if tr.finished() { link.transfer_done().await; }
-                }
             }
-            air_active = air;
         }
     }
     drop(radio);
@@ -2213,6 +2491,7 @@ fn loopback() {
                 wait().await
             }
             assert_eq!(fs::read(folder.join("payload.bin")).unwrap(), bytes);
+            assert!(observer.lock().unwrap().transfer_succeeded);
             println!("GPUI actor: receive + explicit accept + history + 131073 bytes verified");
             let id = observer
                 .lock()
@@ -2233,6 +2512,42 @@ fn loopback() {
                 assert_eq!(state.default_devices.len(),usize::from(pinned));
                 println!("GPUI TLS peer default={pinned}");
             }
+            if std::env::var_os("NEKODROP_SDK_LOOPBACK").is_some(){
+                let exe=std::env::current_exe().unwrap();
+                let owner=exe.display().to_string();
+                let sdk=nekodrop_sdk::Client::from_executable(exe).unwrap();
+                tx.send(Action::Mcp(false,false)).unwrap();
+                tx.send(Action::AppLink(None,true)).unwrap();
+                while !observer.lock().unwrap().app_links.enabled {wait().await;}
+                assert!(!observer.lock().unwrap().mcp.enabled);
+                assert_eq!(sdk.status().await.unwrap()["linked"],false);
+                assert_eq!(sdk.devices().await.unwrap_err(),"not_linked");
+                tx.send(Action::AppLink(Some(owner.clone()),true)).unwrap();
+                while !observer.lock().unwrap().app_links.apps.iter().any(|(p,v)|p==&owner&&*v==Some(true)){wait().await;}
+                let devices=sdk.devices().await.unwrap();
+                let row=devices["devices"].as_array().unwrap().iter().find(|r|r["target"]["id"]==id).unwrap();
+                let target:nekodrop_sdk::Target=serde_json::from_value(row["target"].clone()).unwrap();
+                let sdk_file=root.join("SDK 文件.bin");
+                fs::write(&sdk_file,&bytes).unwrap();
+                let paths=vec![sdk_file.display().to_string()];
+                let mut stale=target.clone();
+                stale.generation.push('!');
+                assert_eq!(sdk.send_files(stale,paths.clone()).await.unwrap_err(),"stale_device");
+                let mut job=sdk.send_files(target,paths).await.unwrap();
+                let job_id=job["id"].as_str().unwrap().to_owned();
+                while job["terminal"]!=true{
+                    job=sdk.watch(&job_id,job["seq"].as_u64().unwrap()).await.unwrap();
+                }
+                assert_eq!(job["state"],"sent");
+                assert_eq!(fs::read(root.join("return/SDK 文件.bin")).unwrap(),bytes);
+                assert_eq!(sdk.transfer(&job_id).await.unwrap(),job);
+                assert_eq!(sdk.cancel(&job_id).await.unwrap_err(),"unknown_job");
+                tx.send(Action::AppLink(Some(owner.clone()),false)).unwrap();
+                while observer.lock().unwrap().app_links.apps.iter().any(|(p,v)|p==&owner&&*v==Some(true)){wait().await;}
+                assert_eq!(sdk.transfer(&job_id).await.unwrap_err(),"not_linked");
+                tx.send(Action::AppLink(None,false)).unwrap();
+                println!("SDK: MCP off, pending, grant, stale guard, 131073 bytes, watch, sent, cancel guard and revocation verified");
+            }
             tx.send(Action::Stage(vec![path.to_string_lossy().into_owned()]))
                 .unwrap();
             tx.send(Action::Transfer(
@@ -2245,7 +2560,7 @@ fn loopback() {
                 .unwrap()
                 .history
                 .iter()
-                .any(|r| r.is_sent() && !r.failed())
+                .any(|r| r.is_sent() && !r.failed() && r.name.contains("payload.bin"))
             {
                 wait().await
             }
@@ -2300,8 +2615,8 @@ fn upgrade_settings_window() {
     });
     let live = Live { tx, data };
     let l = live.clone();
-    gpui::Application::new().run(move |cx| {
-        cx.on_window_closed(|cx| {
+    gpui_platform::application().run(move |cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
             }
@@ -2313,9 +2628,10 @@ fn upgrade_settings_window() {
             assert!(!std::env::current_exe().unwrap().with_file_name("nekodrop-engine.exe").exists());
             ui.live = Some(l.clone());
             let (tx, rx) = std::sync::mpsc::channel();
-            super::shell::start(&ui, cx, tx, rx).unwrap();
+            let startup = super::shell::start(&mut ui, cx, tx, rx).unwrap().unwrap();
             let link = l.clone();
             cx.spawn(async move |cx| {
+                if let Err(warning) = startup.await { eprintln!("{warning}"); }
                 let mut version = 0;
                 let mut last = String::new();
                 loop {
@@ -2342,7 +2658,7 @@ fn upgrade_settings_window() {
                         let next=(s.bars.len(),s.tray_groups.len());
                         if counts!=next {println!("QA UI bars={} menus={}",next.0,next.1);counts=next;}
                         if s.plugin_dialog.is_some() && active.is_none(){println!("QA dialog {}",s.plugin_dialog.as_ref().unwrap()["title"]);}
-                        if cx.update(|cx|crate::plugin_views::sync_prompt(&mut active,s.plugin_dialog.as_ref(),&link,cx)).is_err(){break;}
+                        cx.update(|cx|crate::plugin_views::sync_prompt(&mut active,s.plugin_dialog.as_ref(),&link,cx));
                     }
                 }
             }).detach();

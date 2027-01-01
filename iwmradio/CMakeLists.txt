@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Intel 9000-series (Wireless-AC 9560, 8086:A370) user-mode radio bring-up and NPP-Radio v1 daemon.
+# Intel 8000/9000-series (Wireless-AC 8265/9560/9260) radio bring-up and NPP-Radio v1 daemon.
 cmake_minimum_required(VERSION 3.20)
 project(iwmradio CXX)
 
@@ -29,11 +29,12 @@ target_link_libraries(iwm_probe PRIVATE radiocommon winmm advapi32)
 add_executable(nekodrop-radio-iwm
   src/iwm_radio_main.cpp
   src/iwm.cpp
+  src/iwm_sta.cpp
   src/iwm_fw.cpp
 )
 target_compile_definitions(nekodrop-radio-iwm PRIVATE ${IWM_DEFS})
 target_compile_options(nekodrop-radio-iwm PRIVATE ${IWM_OPTS})
-target_link_libraries(nekodrop-radio-iwm PRIVATE radiocommon winmm advapi32)
+target_link_libraries(nekodrop-radio-iwm PRIVATE radiocommon_sta winmm advapi32)
 
 add_executable(iwm_selftest
   tests/iwm_selftest.cpp

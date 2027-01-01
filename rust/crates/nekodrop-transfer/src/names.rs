@@ -3,6 +3,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_NAME_UNITS: usize = 255;
 pub const MAX_NAME_ATTEMPTS: u32 = 10_000;
@@ -44,24 +45,85 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// One non-hidden filesystem component from sender-controlled text.
-pub fn safe_name(name: &str, fallback: &str) -> String {
-    let replaced = name.replace('\\', "/");
-    let leaf = replaced.rsplit('/').next().unwrap_or("");
-    let leaf: String = leaf.nfc().collect();
-    let cleaned = unsafe_char().replace_all(&leaf, "");
+fn finish_leaf(cleaned: &str) -> String {
     // Windows drops trailing dots and spaces itself, which would let two
     // different names land on one file.
     let cleaned = cleaned
         .trim()
         .trim_start_matches('.')
         .trim_end_matches(['.', ' ']);
-    let (stem, ext) = split_ext(cleaned);
-    let mut stem = stem.to_string();
-    let first = stem.split('.').next().unwrap_or("");
+    let first = cleaned.split('.').next().unwrap_or("");
     if device_name().is_match(first) {
-        stem.insert(0, '_');
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_owned()
     }
+}
+
+fn clean_shortcut_prefix(label: &str) -> String {
+    // A URL label is already a single component. Keep the host even when
+    // the last URL segment contains a Windows path separator.
+    let label: String = label.replace(['/', '\\'], "-").nfc().collect();
+    if label.contains('\u{200d}') {
+        let mut cleaned = String::with_capacity(label.len());
+        for cluster in label.graphemes(true) {
+            // Keep internal emoji joiners only within a single grapheme.
+            if cluster.contains('\u{200d}')
+                && cluster.split('\u{200d}').all(|s| !s.is_empty() && !has_unsafe_char(s))
+            {
+                cleaned.push_str(cluster);
+            } else {
+                cleaned.push_str(&unsafe_char().replace_all(cluster, ""));
+            }
+        }
+        finish_leaf(&cleaned)
+    } else {
+        finish_leaf(&unsafe_char().replace_all(&label, ""))
+    }
+}
+
+/// A host and URL path form one stem, even when they contain dots.
+pub(crate) fn shortcut_name(label: &str) -> String {
+    let budget = MAX_NAME_UNITS - format!("-{}.url", MAX_NAME_ATTEMPTS - 1).len();
+    // Include one extra grapheme to detect overflow. If filtering or NFC
+    // shortens the prefix, grow it geometrically until the boundary is known.
+    let mut count = budget + 1;
+    let mut stem = loop {
+        if label.len() <= count {
+            break clean_shortcut_prefix(label);
+        }
+        let Some((end, _)) = label.grapheme_indices(true).nth(count) else {
+            break clean_shortcut_prefix(label);
+        };
+        let prefix = clean_shortcut_prefix(&label[..end]);
+        if utf16_len(&prefix) > budget {
+            break prefix;
+        }
+        count = count.saturating_mul(2);
+    };
+    let mut units = 0;
+    for (i, cluster) in stem.grapheme_indices(true) {
+        units += utf16_len(cluster);
+        if units > budget {
+            stem.truncate(i);
+            break;
+        }
+    }
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        "link.url".into()
+    } else {
+        format!("{stem}.url")
+    }
+}
+
+/// One non-hidden filesystem component from sender-controlled text.
+pub fn safe_name(name: &str, fallback: &str) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let leaf: String = leaf.nfc().collect();
+    let cleaned = finish_leaf(&unsafe_char().replace_all(&leaf, ""));
+    let (stem, ext) = split_ext(&cleaned);
+    let mut stem = stem.to_string();
     while utf16_len(&stem) + utf16_len(ext) > MAX_NAME_UNITS && !stem.is_empty() {
         stem.pop();
     }
@@ -78,8 +140,37 @@ pub fn numbered(name: &str, number: u32) -> String {
     if number == 0 {
         return name.to_string();
     }
+    let suffix = format!("-{number}");
+    let budget = MAX_NAME_UNITS - suffix.len();
     let (stem, ext) = split_ext(name);
-    format!("{stem}-{number}{ext}")
+    if name.len() <= budget || utf16_len(name) <= budget {
+        return format!("{stem}{suffix}{ext}");
+    }
+    // If the extension alone would consume the budget, number the entire
+    // component instead of losing the stem or inventing a shorter extension.
+    let ext_units = utf16_len(ext);
+    let (stem, ext, left) = if ext_units >= budget {
+        (name, "", budget)
+    } else {
+        (stem, ext, budget - ext_units)
+    };
+    format!("{}{suffix}{ext}", fit_stem(stem, left))
+}
+
+/// Longest whole-grapheme prefix within a Windows UTF-16 component budget.
+pub fn fit_stem(stem: &str, mut left: usize) -> &str {
+    if stem.len() <= left || utf16_len(stem) <= left {
+        return stem;
+    }
+    let mut end = 0;
+    for cluster in stem.graphemes(true) {
+        let Some(rest) = left.checked_sub(utf16_len(cluster)) else {
+            break;
+        };
+        left = rest;
+        end += cluster.len();
+    }
+    &stem[..end]
 }
 
 /// Unicode case folding close enough for comparing stored names.
@@ -147,25 +238,59 @@ pub fn sanitize_incoming_relative_path(raw: &str) -> (Vec<String>, String) {
     };
     let leaf = sanitize_incoming_name(last);
 
-    let mut dirs = Vec::new();
-    let mut used_utf16 = 0usize;
-    for seg in parts {
-        if dirs.len() >= MAX_DIR_DEPTH {
-            break;
-        }
-        let cleaned = sanitize_incoming_name_with_fallback(seg, "");
-        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    // Decide each name from its prefix only. A longer child must never
+    // change the album name used for files directly inside that album.
+    const SUFFIX: usize = 17; // '~' and 16 hex digits
+    let mut dirs: Vec<String> = Vec::new();
+    let mut remaining = MAX_DIR_UTF16_LEN;
+    for (index, &seg) in parts.iter().enumerate() {
+        let mut name = sanitize_incoming_name_with_fallback(seg, "");
+        if name.is_empty() || name == "." || name == ".." {
             continue;
         }
-        let seg_len = utf16_len(&cleaned) + 1;
-        if used_utf16 + seg_len > MAX_DIR_UTF16_LEN {
+        let len = utf16_len(&name);
+        // Always reserve one terminal alias, even for a direct file: its
+        // siblings may arrive in a later batch with additional subfolders.
+        let available = remaining - (SUFFIX + 1);
+        if dirs.len() + 1 == MAX_DIR_DEPTH || available <= len.min(SUFFIX) {
+            // The reserve can still hold several short names (e.g. c/sub).
+            // Only fold a tail if the actual sanitized path cannot fit.
+            let start = dirs.len();
+            for &part in &parts[index..] {
+                let next = sanitize_incoming_name_with_fallback(part, "");
+                if next.is_empty() {
+                    continue;
+                }
+                let cost = utf16_len(&next) + 1;
+                if cost > remaining || dirs.len() == MAX_DIR_DEPTH {
+                    // No room for every level. Preserve distinct paths and
+                    // leaf names rather than merging files into an ancestor.
+                    dirs.truncate(start);
+                    dirs.push(directory_suffix(&parts.join("/")));
+                    break;
+                }
+                remaining -= cost;
+                dirs.push(next);
+            }
             break;
         }
-        used_utf16 += seg_len;
-        dirs.push(cleaned);
+        if len >= available {
+            // Hash the full component, not the leaf sanitizer's first
+            // 199 UTF-16 units. Keep room for ordinary subfolders, too.
+            let limit = (available - 1).min(120);
+            let prefix = fit_stem(&name, limit - SUFFIX).trim_end_matches(is_trailing_pad);
+            name = format!("{prefix}{}", directory_suffix(seg));
+        }
+        remaining -= utf16_len(&name) + 1;
+        dirs.push(name);
     }
-
     (dirs, leaf)
+}
+
+fn directory_suffix(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw.nfc().collect::<String>().as_bytes());
+    format!("~{}", hex::encode(&digest[..8]))
 }
 
 /// The fallback must itself be a trusted leaf name.
@@ -336,6 +461,73 @@ mod relative_path_tests {
         let (dirs, leaf) = sanitize_incoming_relative_path(r"album\sub\.ehviewer");
         assert_eq!(dirs, vec!["album", "sub"]);
         assert_eq!(leaf, ".ehviewer");
+    }
+
+    #[test]
+    fn long_albums_keep_their_own_directories() {
+        let album = "长".repeat(170);
+        let path = |s: &str| sanitize_incoming_relative_path(s).0;
+        let fitting = "长".repeat(152);
+        assert_eq!(path(&format!("download/{fitting}/a")), ["download", fitting.as_str()]);
+        // Includes the old exact-fit boundary: a 170-unit name used to
+        // leave no space at all for a subfolder in a later transfer.
+        for len in [152, 153, 154, 169, 170, 171] {
+            let parent = format!("download/{}", "长".repeat(len));
+            let direct = path(&format!("{parent}/a"));
+            let nested = path(&format!("{parent}/sub/b"));
+            assert_eq!(direct.len(), 2);
+            assert_eq!(nested.len(), 3);
+            assert_eq!(direct, nested[..2]);
+            assert_eq!(nested[2], "sub");
+        }
+        let dirs = path(&format!("download/{album}长/00000001.webp"));
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], "download");
+        assert!(dirs[1].starts_with('长'));
+        assert_eq!(dirs, path(&format!(r"download\{album}长\.ehviewer")));
+        for child in ["sub".to_owned(), "c".repeat(50), "长".repeat(200)] {
+            let nested = path(&format!("download/{album}长/{child}/b"));
+            assert_eq!(nested.len(), 3);
+            assert_eq!(dirs, nested[..2]);
+            assert!(nested.iter().map(|s| utf16_len(s) + 1).sum::<usize>() <= 180);
+        }
+        assert!(dirs.iter().map(|s| utf16_len(s) + 1).sum::<usize>() <= 180);
+
+        let shared = "x".repeat(220);
+        assert_ne!(path(&format!("{shared}a/a")), path(&format!("{shared}b/a")));
+        let emoji = "👩‍💻".repeat(40);
+        let shortened = path(&format!("{emoji}/a"));
+        let (prefix, _) = shortened[0].split_once('~').unwrap();
+        assert!(prefix.graphemes(true).all(|g| g == "👩‍💻"));
+    }
+
+    #[test]
+    fn terminal_reserve_keeps_short_subtrees_together() {
+        // 9 + 153 used, 18 left. A direct file and c/sub must share c.
+        let parent = format!("download/{}/c", "x".repeat(152));
+        let direct = sanitize_incoming_relative_path(&format!("{parent}/.ehviewer")).0;
+        let nested = sanitize_incoming_relative_path(&format!("{parent}/sub/page.webp")).0;
+        assert_eq!(direct[2], "c");
+        assert_eq!(direct, nested[..3]);
+        assert_eq!(nested[3], "sub");
+        let exact = sanitize_incoming_relative_path(&format!("{parent}/123456789012345/a")).0;
+        assert_eq!(exact.iter().map(|s| utf16_len(s) + 1).sum::<usize>(), 180);
+        assert_eq!(direct, exact[..3]);
+    }
+
+    #[test]
+    fn exhausted_budgets_never_flatten_distinct_tails() {
+        for parent in [
+            "a/".repeat(32),
+            format!("{}/", "x".repeat(179)),
+            "zzzzzzzzzzzzzzzzzzzz/".repeat(11),
+        ] {
+            let a = sanitize_incoming_relative_path(&format!("{parent}left/file")).0;
+            let b = sanitize_incoming_relative_path(&format!("{parent}right/file")).0;
+            assert_ne!(a, b);
+            assert!(!a.is_empty() && a.len() <= 32);
+            assert!(a.iter().map(|s| utf16_len(s) + 1).sum::<usize>() <= 180);
+        }
     }
 
     #[test]

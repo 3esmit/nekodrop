@@ -460,14 +460,29 @@ struct CeRuntime {
     return true;
   }
 
+  uint32_t rx_invalid_logged = 0;
+
   bool poll_rx(unsigned pipe, const uint8_t *&pkt, unsigned &len, size_t &rx_idx,
-               size_t &st_idx) {
+               size_t &st_idx, const LogFn *log = nullptr) {
     rx_idx = (pipe == 1) ? 1u : 3u;
     st_idx = (pipe == 1) ? 2u : 4u;
     const auto &rx = layout.rings[rx_idx];
     const auto &st = layout.rings[st_idx];
-    const uint32_t producer = get32_le(arena.cpu + st.writeback);
-    return WcnCePollRx(&rx, &st, arena.cpu, producer, &len, &pkt) == WcnOk;
+    const uint32_t producer =
+        *reinterpret_cast<const volatile uint32_t *>(arena.cpu + st.writeback);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const WcnResult rc = WcnCePollRx(&rx, &st, arena.cpu, producer, &len, &pkt);
+    if (rc == WcnInvalid && log && *log && rx_invalid_logged < 8u) {
+      ++rx_invalid_logged;
+      const uint8_t *ent =
+          arena.cpu + st.descriptors + static_cast<size_t>(st.consumer) * st.words * 4u;
+      char eb[176];
+      std::snprintf(eb, sizeof(eb),
+                    "radio: ce: poll_rx INVALID pipe=%u prod=%u st_c=%u rx_c=%u rx_p=%u len=%u",
+                    pipe, producer, st.consumer, rx.consumer, rx.posted, get16_le(ent + 2u));
+      (*log)(eb);
+    }
+    return rc == WcnOk;
   }
 
   void recycle_rx(size_t rx_idx, size_t st_idx, IQcaMmio &bus) {
@@ -598,6 +613,214 @@ bool submit_ce_wmi_cmd(WcnHtc &htc, WcnCeRing &ce3_tx, uint8_t *arena_cpu, uint6
     return false;
   }
   return true;
+}
+
+void parse_service_ready_ext_hw_modes(std::span<const uint8_t> body,
+                                      std::vector<HwModeCap> &modes_out,
+                                      std::vector<MacPhyFreqCap> &phys_out) {
+  modes_out.clear();
+  phys_out.clear();
+  size_t off = 0u;
+  unsigned array_idx = 0u;
+  while (off + 4u <= body.size()) {
+    const uint32_t hdr = get32_le(body.data() + off);
+    const uint32_t tag = hdr >> 16;
+    const uint32_t len = hdr & 0xFFFFu;
+    if ((len & 3u) != 0u || off + 4u + len > body.size()) break;
+    const uint8_t *v = body.data() + off + 4u;
+    if (tag == WcnWmiTagArrayStruct) {
+      if (array_idx == 0u) {
+        size_t sub = 0u;
+        while (sub + 4u <= len) {
+          const uint32_t sh = get32_le(v + sub);
+          const uint32_t stag = sh >> 16;
+          const uint32_t slen = sh & 0xFFFFu;
+          if ((slen & 3u) != 0u || sub + 4u + slen > len) break;
+          if (stag == WcnWmiTagHwMode && slen >= 12u) {
+            HwModeCap m{};
+            m.id = get32_le(v + sub + 4u);
+            m.phy_map = get32_le(v + sub + 8u);
+            m.cfg_type = get32_le(v + sub + 12u) & 0x0FFFFFFFu;
+            modes_out.push_back(m);
+          }
+          sub += 4u + slen;
+        }
+      } else if (array_idx == 1u) {
+        size_t sub = 0u;
+        while (sub + 4u <= len) {
+          const uint32_t sh = get32_le(v + sub);
+          const uint32_t stag = sh >> 16;
+          const uint32_t slen = sh & 0xFFFFu;
+          if ((slen & 3u) != 0u || sub + 4u + slen > len) break;
+          if (stag == WcnWmiTagMacPhyCaps && slen >= 88u) {
+            const uint8_t *mp = v + sub + 4u;
+            MacPhyFreqCap p{};
+            p.hw_mode_id = get32_le(mp + 0u);
+            p.phy_id = get32_le(mp + 8u);
+            p.bands = get32_le(mp + 16u);
+            p.tlv_len = slen;
+            if (slen >= 232u) {
+              p.low_2g = get32_le(mp + 216u);
+              p.high_2g = get32_le(mp + 220u);
+              p.low_5g = get32_le(mp + 224u);
+              p.high_5g = get32_le(mp + 228u);
+            }
+            phys_out.push_back(p);
+          }
+          sub += 4u + slen;
+        }
+      }
+      ++array_idx;
+    }
+    off += 4u + len;
+  }
+}
+
+uint32_t parse_service_ready_ext2_sbs_freq(std::span<const uint8_t> body,
+                                           uint32_t *hw_mode_id_out) {
+  if (hw_mode_id_out) *hw_mode_id_out = 0u;
+  size_t off = 0u;
+  unsigned array_idx = 0u;
+  while (off + 4u <= body.size()) {
+    const uint32_t hdr = get32_le(body.data() + off);
+    const uint32_t tag = hdr >> 16;
+    const uint32_t len = hdr & 0xFFFFu;
+    if ((len & 3u) != 0u || off + 4u + len > body.size()) break;
+    const uint8_t *v = body.data() + off + 4u;
+    if (tag == WcnWmiTagArrayStruct) {
+      /* 8th ARRAY_STRUCT (0-indexed #7) in WMI_SERVICE_READY_EXT2_EVENT carries
+       * ath12k_wmi_dbs_or_sbs_cap_params { hw_mode_id, sbs_lower_band_end_freq }. */
+      if (array_idx == 7u && len >= 8u) {
+        uint32_t mode_id = 0u;
+        uint32_t cutoff = 0u;
+        if (len >= 12u && (get32_le(v) & 0xFFFFu) >= 8u && (get32_le(v) >> 16) != 0u &&
+            4u + (get32_le(v) & 0xFFFFu) <= len) {
+          mode_id = get32_le(v + 4u);
+          cutoff = get32_le(v + 8u);
+        } else {
+          mode_id = get32_le(v + 0u);
+          cutoff = get32_le(v + 4u);
+        }
+        /* Reject implausible cutoffs outside the 5 GHz band so firmware TLV layout
+         * shifts can never silently enable a bogus 5G+5G SBS split. */
+        if (cutoff >= 5000u && cutoff <= 6000u) {
+          if (hw_mode_id_out) *hw_mode_id_out = mode_id;
+          return cutoff;
+        }
+        return 0u;
+      }
+      ++array_idx;
+    }
+    off += 4u + len;
+  }
+  return 0u;
+}
+
+uint32_t pick_dual_mac_hw_mode(const std::vector<HwModeCap> &modes, uint32_t *picked_cfg_out,
+                               const std::vector<MacPhyFreqCap> &phys, bool want_dual_5g) {
+  auto count_5g_phys = [&](uint32_t mode_id) -> unsigned {
+    unsigned n = 0u;
+    for (const MacPhyFreqCap &p : phys) {
+      if (p.hw_mode_id == mode_id && (p.bands & WcnWmiWlan5gCap) != 0u) ++n;
+    }
+    return n;
+  };
+  auto has_dbs_2g_5g_phys = [&](uint32_t mode_id) -> bool {
+    unsigned n2 = 0u, n5 = 0u;
+    for (const MacPhyFreqCap &p : phys) {
+      if (p.hw_mode_id != mode_id) continue;
+      if ((p.bands & WcnWmiWlan2gCap) != 0u) ++n2;
+      if ((p.bands & WcnWmiWlan5gCap) != 0u) ++n5;
+    }
+    return n2 >= 1u && n5 >= 1u;
+  };
+
+  if (want_dual_5g) {
+    /* First prefer any advertised multi-PHY mode where >= 2 PHYs both support 5 GHz
+     * (e.g. WCN7850 HBS/SBS mode 0x8: phy0=5G, phy1=5G). */
+    for (const HwModeCap &m : modes) {
+      if (count_5g_phys(m.id) >= 2u) {
+        if (picked_cfg_out) *picked_cfg_out = m.cfg_type;
+        return m.id;
+      }
+    }
+  } else if (!phys.empty()) {
+    /* When 2.4 GHz + 5 GHz DBS is requested (default startup / 2.4 GHz scans & STA),
+     * prefer a multi-PHY mode that actually exposes both a 2.4 GHz and a 5 GHz PHY. */
+    auto dbs_rank = [](uint32_t cfg_type) -> int {
+      switch (cfg_type) {
+        case WcnWmiHwModeDbsOrSbs: return 0;
+        case WcnWmiHwModeDbsSbs: return 1;
+        case WcnWmiHwModeDbs: return 2;
+        default: return 10;
+      }
+    };
+    int best_r = 99;
+    uint32_t best_id = 0u, best_cfg = 0u;
+    for (const HwModeCap &m : modes) {
+      if (m.phy_map <= 1u || !has_dbs_2g_5g_phys(m.id)) continue;
+      const int r = dbs_rank(m.cfg_type);
+      if (r < best_r) {
+        best_r = r;
+        best_id = m.id;
+        best_cfg = m.cfg_type;
+      }
+    }
+    if (best_r < 99) {
+      if (picked_cfg_out) *picked_cfg_out = best_cfg;
+      return best_id;
+    }
+  }
+
+  auto rank = [&](uint32_t cfg_type) -> int {
+    if (want_dual_5g) {
+      switch (cfg_type) {
+        case WcnWmiHwModeSbs: return 0;
+        case WcnWmiHwModeDbsOrSbs: return 1;
+        case WcnWmiHwModeDbsSbs: return 2;
+        case WcnWmiHwModeDbs: return 3;
+        default: return 99;
+      }
+    }
+    switch (cfg_type) {
+      case WcnWmiHwModeDbsOrSbs: return 0; /* 5: supports both DBS (2G+5G) and HBS/SBS (5G+5G) */
+      case WcnWmiHwModeDbsSbs: return 1;   /* 4: 3-PHY DBS+SBS */
+      case WcnWmiHwModeSbs: return 2;      /* 3: 5G+5G SBS */
+      case WcnWmiHwModeDbs: return 3;      /* 1: 2G+5G DBS */
+      default: return 99;
+    }
+  };
+  int best_rank = 99;
+  uint32_t best_id = WcnWmiHwModeDbs;
+  uint32_t best_cfg = WcnWmiHwModeDbs;
+  for (const HwModeCap &m : modes) {
+    const int r = rank(m.cfg_type);
+    if (r < best_rank) {
+      best_rank = r;
+      best_id = m.id;
+      best_cfg = m.cfg_type;
+    }
+  }
+  if (picked_cfg_out) *picked_cfg_out = best_cfg;
+  return best_id;
+}
+
+bool hw_mode_splits_5g_freqs(const std::vector<MacPhyFreqCap> &phys, uint32_t mode_id,
+                             uint32_t sbs_cutoff_mhz, uint16_t freq_a, uint16_t freq_b) {
+  if (freq_a < 5000u || freq_b < 5000u || freq_a == freq_b) return false;
+  const uint32_t lo = std::min(freq_a, freq_b);
+  const uint32_t hi = std::max(freq_a, freq_b);
+  if (sbs_cutoff_mhz >= 5000u && lo <= sbs_cutoff_mhz && hi > sbs_cutoff_mhz) {
+    return true;
+  }
+  int phy_a = -1, phy_b = -1;
+  for (const MacPhyFreqCap &p : phys) {
+    if (p.hw_mode_id != mode_id || (p.bands & WcnWmiWlan5gCap) == 0u) continue;
+    if (p.low_5g == 0u || p.high_5g == 0u) continue;
+    if (freq_a >= p.low_5g && freq_a <= p.high_5g && phy_a < 0) phy_a = static_cast<int>(p.phy_id);
+    if (freq_b >= p.low_5g && freq_b <= p.high_5g && phy_b < 0) phy_b = static_cast<int>(p.phy_id);
+  }
+  return phy_a >= 0 && phy_b >= 0 && phy_a != phy_b;
 }
 
 BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator &wlfw_alloc,
@@ -1010,8 +1233,11 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
                   " count=" + std::to_string(count) + " total=" +
                   std::to_string(req_total >> 10) + " KiB max_cfg=" +
                   std::to_string(max_layouts) + " [" + hstr + "]");
+    const AlignPolicy effective_align =
+        cfg.mem_align_explicit ? cfg.mem_align
+                               : default_wlfw_align_for_board(cfg.subven, cfg.subdev);
     const MemPlanResult plan =
-        plan_wlfw_memory(std::span<const WcnWlfwMemory>(segs, count), wlfw_alloc, cfg.mem_align,
+        plan_wlfw_memory(std::span<const WcnWlfwMemory>(segs, count), wlfw_alloc, effective_align,
                          cfg.coherent_limit, cfg.allow_delayed_retry, is_retry, cfg.skip_caldb);
     if (plan.status == MemPlanStatus::Failed) {
       res.error = "WLFW memory plan failed: " + plan.note;
@@ -1419,9 +1645,14 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
   }
 
   WcnWmi wmi{};
+  std::vector<HwModeCap> hw_modes;
+  std::vector<MacPhyFreqCap> mac_phys;
+  uint32_t sbs_lower_band_end_freq = 0u;
+  uint32_t sbs_hw_mode_id = 0u;
   std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pending_wmi;
   std::vector<std::vector<uint8_t>> pending_htt;
   std::function<void(std::span<const uint8_t>)> *active_htt_cb = nullptr;
+  uint32_t htc_invalid_logged = 0u;
   auto poll_ce_htc = [&](bool &saw_htt_ver, bool &saw_wmi_ready,
                          const std::function<void(uint32_t, std::span<const uint8_t>)> *on_wmi,
                          bool quiet_wmi) {
@@ -1429,9 +1660,30 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
       const uint8_t *pkt = nullptr;
       unsigned plen = 0;
       size_t rx_idx = 0, st_idx = 0;
-      while (ce.poll_rx(pipe, pkt, plen, rx_idx, st_idx)) {
+      while (ce.poll_rx(pipe, pkt, plen, rx_idx, st_idx, log ? &log : nullptr)) {
+        /* Copy packet and recycle the CE RX slot BEFORE invoking any WMI/HTT callback.
+         * Callbacks (e.g. WifiStation assoc/deauth -> QcaStation send_wmi/poll_until)
+         * re-enter poll_ce_htc; recycling after the callback would double-process and
+         * double-recycle the same slot, advancing consumer past producer permanently. */
+        uint8_t pkt_copy[kCeRxBufSz];
+        const unsigned copy_len = std::min<unsigned>(plen, kCeRxBufSz);
+        if (copy_len > 0u) std::memcpy(pkt_copy, pkt, copy_len);
         WcnHtcPacket hp{};
-        const WcnResult hr = WcnHtcReceive(&htc, pipe, pkt, plen, &hp);
+        const WcnResult hr = WcnHtcReceive(&htc, pipe, pkt_copy, copy_len, &hp);
+        ce.recycle_rx(rx_idx, st_idx, bus);
+        if (hr != WcnOk && log && htc_invalid_logged < 16u) {
+          ++htc_invalid_logged;
+          char hb[160];
+          std::snprintf(hb, sizeof(hb),
+                        "radio: htc: rx INVALID pipe=%u len=%u hdr=%02X %02X %02X %02X %02X %02X %02X %02X cred=%u",
+                        pipe, copy_len,
+                        copy_len > 0 ? pkt_copy[0] : 0, copy_len > 1 ? pkt_copy[1] : 0,
+                        copy_len > 2 ? pkt_copy[2] : 0, copy_len > 3 ? pkt_copy[3] : 0,
+                        copy_len > 4 ? pkt_copy[4] : 0, copy_len > 5 ? pkt_copy[5] : 0,
+                        copy_len > 6 ? pkt_copy[6] : 0, copy_len > 7 ? pkt_copy[7] : 0,
+                        htc.endpoints[htc.wmi].credits);
+          log(hb);
+        }
         if (hr == WcnOk && hp.bytes > 0) {
           if (hp.endpoint == htc.wmi) {
             if (on_wmi) {
@@ -1448,7 +1700,13 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
             } else {
               uint32_t ev_id = 0;
               const WcnResult wr = WcnWmiEvent(&wmi, hp.body, hp.bytes, &ev_id);
-              if (ev_id == WcnWmiReady && wr == WcnOk) {
+              if (ev_id == WcnWmiServiceExt && wr == WcnOk && hp.bytes > 4u) {
+                parse_service_ready_ext_hw_modes(
+                    std::span<const uint8_t>(hp.body + 4u, hp.bytes - 4u), hw_modes, mac_phys);
+              } else if (ev_id == WcnWmiServiceExt2 && wr == WcnOk && hp.bytes > 4u) {
+                sbs_lower_band_end_freq = parse_service_ready_ext2_sbs_freq(
+                    std::span<const uint8_t>(hp.body + 4u, hp.bytes - 4u), &sbs_hw_mode_id);
+              } else if (ev_id == WcnWmiReady && wr == WcnOk) {
                 saw_wmi_ready = true;
               }
               if (log) {
@@ -1479,7 +1737,6 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
             }
           }
         }
-        ce.recycle_rx(rx_idx, st_idx, bus);
       }
     }
   };
@@ -1619,10 +1876,39 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
                   res.htt_major, res.htt_minor, wmi.caps.supported_bands, wmi.caps.radios,
                   wmi.caps.tx_chain_mask, wmi.caps.rx_chain_mask);
     log(mbuf);
+    if (!hw_modes.empty() || sbs_lower_band_end_freq != 0u) {
+      std::string hm = "radio: checkpoint 11 (hw_modes):";
+      for (const HwModeCap &m : hw_modes) {
+        char tb[48];
+        std::snprintf(tb, sizeof(tb), " [id=0x%X phy=0x%X cfg=%u]", m.id, m.phy_map, m.cfg_type);
+        hm += tb;
+      }
+      if (sbs_lower_band_end_freq != 0u) {
+        char sb[64];
+        std::snprintf(sb, sizeof(sb), " sbs_cutoff=%uMHz(mode=0x%X)",
+                      sbs_lower_band_end_freq, sbs_hw_mode_id);
+        hm += sb;
+      }
+      log(hm);
+    }
+    if (!mac_phys.empty()) {
+      std::string mp = "radio: checkpoint 11 (mac_phys):";
+      for (const MacPhyFreqCap &p : mac_phys) {
+        char tb[112];
+        std::snprintf(tb, sizeof(tb), " [m=0x%X p=%u b=0x%X len=%u 2g=%u-%u 5g=%u-%u]",
+                      p.hw_mode_id, p.phy_id, p.bands, p.tlv_len,
+                      p.low_2g, p.high_2g, p.low_5g, p.high_5g);
+        mp += tb;
+      }
+      log(mp);
+    }
   }
   if (cfg.post_ready) {
     PostReadyContext pr{bus, dma, dp, wmi, cfg.coherent_limit, res.bhi_off, {}, {}, {}, {}, {}, {},
                         {}, {}};
+    pr.hw_modes = hw_modes;
+    pr.mac_phys = mac_phys;
+    pr.sbs_lower_band_end_freq = sbs_lower_band_end_freq;
     std::memcpy(pr.hw_mac.data(), wmi.mac, 6u);
     active_htt_cb = &pr.on_htt_t2h;
     pr.is_fw_crashed = [&]() -> bool {
@@ -1676,7 +1962,14 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
       std::string serr;
       if (!submit_ce_wmi_cmd(htc, tx, ce.arena.cpu, ce.arena.pa, cmd_id, body, len, bus, dma,
                              &serr)) {
-        emit(log, std::string("radio: wmi: ") + serr + " for " + (name ? name : "cmd"));
+        const auto &ce2_rx = ce.layout.rings[3];
+        const auto &ce2_st = ce.layout.rings[4];
+        char db[160];
+        std::snprintf(db, sizeof(db), " (cred=%u/%zu ce3=%u/%u/%u ce2=%u/%u/%u)",
+                      htc.endpoints[htc.wmi].credits, need_credits, tx.posted, tx.consumer,
+                      get32_le(ce.arena.cpu + tx.writeback), ce2_rx.posted, ce2_st.consumer,
+                      get32_le(ce.arena.cpu + ce2_st.writeback));
+        emit(log, std::string("radio: wmi: ") + serr + " for " + (name ? name : "cmd") + db);
         return false;
       }
       return true;

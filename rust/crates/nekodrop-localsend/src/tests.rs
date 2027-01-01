@@ -5,6 +5,7 @@ use crate::{
     tls::Identity,
     *,
 };
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -61,10 +62,7 @@ fn identity_persistence_and_pin() {
     let second = Identity::load(Some(d.path())).unwrap();
     assert_eq!(first.fingerprint, second.fingerprint);
     let pem = fs::read(d.path().join("localsend-identity.pem")).unwrap();
-    let cert = rustls_pemfile::certs(&mut pem.as_slice())
-        .next()
-        .unwrap()
-        .unwrap();
+    let cert = CertificateDer::from_pem_slice(&pem).unwrap();
     assert!(tls::matches_peer_certificate(
         &first.fingerprint.to_lowercase(),
         Some(&cert)
@@ -95,12 +93,60 @@ fn legacy_discovery_and_downgrade() {
     );
 }
 #[tokio::test]
+async fn send_only_still_expires_peers_without_a_tcp_listener() {
+    let (engine, mut events) = fixture();
+    engine.remember(&json!({"fingerprint":"Other"}), LOCAL).unwrap();
+    assert_eq!(events.try_recv().unwrap()["event"], "peer");
+    let server = tokio::spawn(engine.clone().run_with_clock(None, || {
+        std::time::Instant::now() + Duration::from_secs(76)
+    }));
+    let gone = timeout(Duration::from_secs(3), events.recv()).await.unwrap().unwrap();
+    assert_eq!(gone, json!({"event":"peer_gone","id":"ls:Other"}));
+    engine.shutdown();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_send_does_not_change_discovery() {
+    let (engine, mut events) = fixture();
+    engine.sends.lock().unwrap().insert("test".into(), engine.stop.child());
+    engine.send_urls("test", "ls:missing", &[URL.into()]).await.unwrap();
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn missing_selector_repairs_roster_before_rediscovery() {
+    for selector in ["ls:Other", "pinned:ls:Other"] {
+        let (engine, mut events) = fixture();
+        let send = engine.send_urls("test", selector, &[URL.into()]);
+        engine.remember(&json!({"fingerprint":"Other"}), LOCAL).unwrap();
+        send.await.unwrap();
+        let mut discoveries = Vec::new();
+        let mut failed = false;
+        while let Ok(event) = events.try_recv() {
+            if event["event"] == "send" {
+                failed = event["state"] == "failed" && event["reason"] == "peer_gone";
+            } else {
+                assert_eq!(event["id"], "ls:Other");
+                discoveries.push(event["event"].clone());
+            }
+        }
+        assert!(failed);
+        assert_eq!(discoveries, ["peer_gone", "peer"]);
+    }
+}
+
+#[tokio::test]
 async fn linked_pinned_selector_rejects_plain_http_before_connecting() {
     let (sender,mut events)=fixture();
     let fp="a".repeat(64);
     sender.remember(&json!({"fingerprint":fp,"protocol":"http"}),LOCAL).unwrap();
     sender.send_urls("test",&format!("pinned:ls:{fp}"),&[URL.into()]).await.unwrap();
-    assert_eq!(terminal(&mut events).await["reason"],"peer_gone");
+    assert_eq!(events.try_recv().unwrap()["event"], "peer");
+    let failed = events.try_recv().unwrap();
+    assert_eq!(failed["event"], "send");
+    assert_eq!(failed["reason"], "peer_gone");
+    assert!(events.try_recv().is_err());
 }
 #[tokio::test]
 async fn wrong_pin_never_falls_back() {

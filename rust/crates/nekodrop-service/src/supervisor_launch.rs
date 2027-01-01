@@ -28,11 +28,17 @@ impl SupervisorInner {
 impl Supervisor {
     pub(super) fn launch(&self, epoch: u64, requested: i32, now: Instant) -> Result<()> {
         self.wait_restore();
-        let (old, traits) = {
+        let radio_alive = self.hw.alive(true);
+        let (old, traits, generation, native_retry, continuing_proxy) = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
                 return Ok(());
             }
+            // An already running proxy session may restart its radio without
+            // pretending that its native driver recovered. Failed starts and
+            // a fresh service instance do not inherit this permission.
+            let continuing_proxy = radio_alive && s.state == RadioState::On
+                && s.rt.proxy_ready && s.rt.card.is_some() && !s.rt.hold;
             s.state = RadioState::Starting;
             // A new launch after terminal failure gets its own budget.
             // Scheduled retries, including the one repair restart, keep theirs.
@@ -41,6 +47,7 @@ impl Supervisor {
             }
             s.detail.clear();
             s.rt.ipv6_detail = false;
+            let generation = s.rt.generation;
             s.rt.generation += 1;
             s.rt.station = false;
             s.rt.retained = false;
@@ -53,14 +60,19 @@ impl Supervisor {
             s.rt.auto_wifi_failures = 0;
             s.rt.probe = None;
             s.rt.passive = None;
-            s.rt.awdl_data = None;
-            s.rt.unicast = None;
+            s.rt.peer = None;
+            s.rt.evidence = ChannelEvidence::default();
             s.rt.unhandled_at = None;
             s.rt.unhandled_count = 0;
-            (s.rt.card.clone(), s.traits())
+            let native_retry = s.rt.native_retry_epoch.take() == Some(epoch);
+            (s.rt.card.clone(), s.traits(), generation, native_retry, continuing_proxy)
         };
         self.publish();
-        if !self.hw.stop(traits, false) && traits.finish_scan_before_stop {
+        let (clean, needs_recovery) = self.stop_radio(traits, generation, epoch);
+        if needs_recovery {
+            return Err(CARD_RECOVERY_DETAIL.into());
+        }
+        if !clean && traits.finish_scan_before_stop {
             // hand_back stops again, finds no radio left, and must still know (#474).
             let mut s = self.lock();
             s.rt.unclean = true;
@@ -80,18 +92,38 @@ impl Supervisor {
                 self.hw.find(None).ok_or("no supported Wi-Fi card")?
             }
         };
+        // Without a probe (radio plugins) starting the radio is the only test there
+        // is, and its ready line clears the fault. Blocking it would be for good.
+        if c.profile.chip == crate::card_catalog::ChipKind::Mt792x || !card::bound_to_our_proxy(&c) {
+            self.check_card_off_bus(&c, epoch)?;
+        }
+        let continuing_proxy = continuing_proxy && clean
+            && self.hw.find(Some(&c.instance_id)).is_some_and(|d| {
+                d.instance_id.eq_ignore_ascii_case(&c.instance_id)
+                    && d.started && d.problem == 0 && card::taken_by_our_proxy(&d)
+            });
+        self.check_power_cycle_required(&c, epoch, native_retry || continuing_proxy)?;
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
                 return Ok(());
             }
-            s.card(&c);
+            if s.card(&c) { self.save(&s); }
 
             s.effective_mode() == NetMode::Concurrent
         };
         let native = fresh && !card::bound_to_proxy(&c);
         if native {
-            let data = self.hw.native(&c);
+            let mut data = self.hw.native(&c);
+            {
+                let mut s = self.lock();
+                let previous = s.rt.resume_network.take();
+                if concurrent && !s.rt.user_off && data.current.is_none() {
+                    // Resume the association the user already had. This does not
+                    // opt saved networks into automatic connection.
+                    data.current = previous;
+                }
+            }
             let windows_private = concurrent && c.network_interface_id.zip(data.current.as_ref())
                 .is_some_and(|(id, net)| self.hw.native_private(id, net));
             let wired = data.current.is_none() && self.hw.wired();
@@ -112,6 +144,9 @@ impl Supervisor {
                 if let Some(net) = &data.current {
                     s.rt.windows_ssid = net.ssid.clone()
                 }
+                s.rt.enterprise = data.current.as_ref()
+                    .filter(|net| concurrent && net.eap_profile.is_some())
+                    .cloned();
                 if concurrent {
                     s.rt.known.import_profiles(data.saved);
                     if let Some(net) = data.current.as_ref().filter(|_| s.rt.user_off || s.rt.manual) {
@@ -128,6 +163,11 @@ impl Supervisor {
                             s.config
                                 .unsupported_networks
                                 .retain(|_, v| v.seen_utc > expired);
+                            if s.config.unsupported_networks.get(&net.ssid)
+                                .is_some_and(|v| crate::wlan::retry_profile(&net, &v.reason))
+                            {
+                                s.config.unsupported_networks.remove(&net.ssid);
+                            }
                             if let Some(reason) =
                                 s.config.unsupported_networks.get(&net.ssid).map(|b| b.reason.clone())
                             {
@@ -144,22 +184,36 @@ impl Supervisor {
                                 self.save(&s);
                                 return Ok(());
                             }
-                            s.rt.known.remember(
-                                &net.ssid,
-                                net.passphrase.clone(),
-                                net.psk_hex.clone(),
-                                net.open,
-                                None,
-                                true,
-                                None,
-                            );
+                            if net.security == "wapi-psk" {
+                                s.rt.known.remember_family(
+                                    &net.ssid, net.passphrase.clone(), net.psk_hex.clone(),
+                                    false, None, true, None, true,
+                                );
+                            } else if net.security != "wapi-cert" && net.eap_profile.is_none() && net.wep.is_none()
+                                && matches!(net.windows_wpa, None | Some(crate::wlan::WindowsWpa::RsnCcmp))
+                            {
+                                s.rt.known.remember(
+                                    &net.ssid,
+                                    net.passphrase.clone(),
+                                    net.psk_hex.clone(),
+                                    net.open,
+                                    None,
+                                    true,
+                                    None,
+                                );
+                            }
                             s.learn_category(&net, windows_private);
                             if !s.caps.station_on_24ghz && net.channel <= 14 {
                                 s.note(format!(
                                     "Wi-Fi: Windows is on 2.4 GHz (channel {}); scanning for a 5 GHz AP",
                                     net.channel
                                 ));
-                                s.rt.pending_join = Some(json!({"ssid":net.ssid,"inherited":true}));
+                                s.rt.pending_join = Some(json!({
+                                    "ssid": net.ssid, "inherited": true,
+                                    "wapi": net.security == "wapi-psk",
+                                    "wapiCert": net.security == "wapi-cert",
+                                    "enterprise": net.eap_profile.is_some(),
+                                }));
                                 s.rt.pending_scan = Some(net.ssid)
                             } else {
                                 s.rt.net = Some(net)
@@ -194,6 +248,18 @@ impl Supervisor {
             } else {
                 None
             };
+            if let Some(n) = n.as_ref().filter(|n| {
+                s.traits().station_on_awdl_channel && !matches!(n.channel, 6 | 44 | 149)
+            }) {
+                // Not remembered as unsupported: the router may change channel.
+                s.note(format!(
+                    "Wi-Fi: the access point is on channel {}, which this card cannot share with AirDrop; AirDrop runs on demand",
+                    n.channel
+                ));
+                s.concurrent_fallback = "channel".into();
+                s.stop();
+                return Ok(());
+            }
             s.ssid = n.as_ref().map(|n| n.ssid.clone()).unwrap_or_default();
             (n, s.launch_config(), s.rt.generation)
         };
@@ -205,10 +271,20 @@ impl Supervisor {
             self.log(&format!("firmware check failed: {e}"));
             return Err(e);
         }
-        if !(self.lock().rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c))) {
+        let bind = {
+            let mut s = self.lock();
+            if s.rt.epoch != epoch {
+                return Ok(());
+            }
+            let bind = !(s.rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c)));
+            if bind {
+                s.rt.bind_attempted = true;
+            }
+            bind
+        };
+        if bind {
             let inf = c.inf_path.rsplit(['\\', '/']).next().unwrap_or_default();
             self.log(&format!("taking the card from {inf}"));
-            self.lock().rt.bind_attempted = true;
             if let Err(e) = self.hw.bind_proxy(&c) {
                 self.log(&format!("taking the card failed: {e}"));
                 let mut s = self.lock();
@@ -247,10 +323,13 @@ impl Supervisor {
 
         let ch = radio_backends::chip_channel_for(
             c.profile.chip,
-            if cfg.pin_channel != 0 {
-                cfg.pin_channel
+            if let Some(n) = net
+                .as_ref()
+                .filter(|_| chip_traits(c.profile.chip).station_on_awdl_channel && sta.is_some())
+            {
+                n.channel
             } else {
-                requested
+                c.profile.launch_channel(requested, cfg.pin_channel)
             },
             Some(&cfg.country),
         );
@@ -274,9 +353,19 @@ impl Supervisor {
                 return Ok(());
             }
             s.rt.he = launch.awdl_he80_override.unwrap_or(cfg.high_throughput);
+            if s.channel == 0
+                && s.effective_pin() == 0
+                && s.config.peer_channel != 0
+                && s.config.peer_channel != ch
+            {
+                let saved = s.config.peer_channel;
+                s.note(format!(
+                    "AirDrop automatic start on {ch}, bypassing saved channel {saved}"
+                ));
+            }
             s.channel = ch;
-            if s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
-                s.config.peer_channel = ch
+            if s.rt.probing != Some(ch) {
+                s.rt.probing = None;
             }
             s.started_at = now;
             s.last_awdl_heard = now;
@@ -288,16 +377,30 @@ impl Supervisor {
             self.save(&s)
         }
         self.log(&format!("starting {} on channel {ch}", launch.exe_name));
-        if let Err(e) = self.hw.radio(launch, gen) {
-            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
-                self.lock().rt.hold = true
-            }
-            return Err(e);
-        }
-        if self.lock().rt.epoch != epoch {
-            return Ok(());
-        }
+        if self.lock().rt.epoch != epoch { return Ok(()); }
+        let started = self.hw.radio(launch, gen);
+        let created = started.is_ok() || self.hw.radio_present() != Some(false);
         let mut s = self.lock();
+        // A failed/cancelled spawn without a handle preserves prior cleanup evidence.
+        // A returned or unverifiable process still creates a cleanup obligation.
+        if created { s.rt.radio_cleanup_verified = false; }
+        if created && s.rt.suspend_epoch.is_some_and(|cancelled| epoch < cancelled) {
+            s.config.card_off_bus = true;
+            s.rt.hold = true;
+            s.rt.resume_after_suspend = false;
+            s.rt.resume = false;
+            s.rt.resume_network = None;
+            s.state = RadioState::Error;
+            s.detail = CARD_RECOVERY_DETAIL.into();
+            self.save(&s);
+        }
+        if s.rt.epoch != epoch { return Ok(()); }
+        if let Err(error) = started {
+            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
+                s.rt.hold = true;
+            }
+            return Err(error);
+        }
         if !s.visible_panels.is_empty() && s.traits().panel_hints {
             s.rt.commands.push_back("panel-open".into())
         }
@@ -305,16 +408,20 @@ impl Supervisor {
     }
     pub(super) fn start_awdl(&self) -> Result<()> {
         let (ch, he, single, stable, no_rotation, no_ldpc, g) = {
-            let s = self.lock();
+            let mut s = self.lock();
+            s.rt.awdl_generation += 1;
             // A concurrent BE200 or BE201 listener cannot change its MAC without a firmware restart.
             // A card whose radio daemon keeps the advertised MAC (for example RTL8851BU)
             // declares the trait instead; speculative host rotation only churns discovery.
-            // A WCN7850 radio in dedicated mode skips periodic MAC rotation so long-running sessions
-            // do not tear down and recreate the STA+TDLS VDEV and active peers.
+            // A WCN7850 radio in dedicated or concurrent station mode skips periodic MAC rotation
+            // so long-running sessions do not tear down and recreate the STA+TDLS VDEV and peers.
             let no_rotation = s.traits().disable_awdl_black_hole_rotation
                 || s.rt.card.as_ref().is_some_and(|c| {
                     use crate::card_catalog::{is_be200, is_be201, ChipKind};
-                    (s.rt.station && (is_be200(&c.profile) || is_be201(&c.profile)))
+                    (s.rt.station
+                        && (is_be200(&c.profile)
+                            || is_be201(&c.profile)
+                            || c.profile.chip == ChipKind::QcaWcn7850))
                         || (s.effective_mode() == NetMode::Dedicated
                             && c.profile.chip == ChipKind::QcaWcn7850)
                 });
@@ -325,7 +432,7 @@ impl Supervisor {
                 s.config.stable_awdl_address,
                 no_rotation,
                 s.traits().no_rx_ldpc,
-                s.rt.generation,
+                s.rt.awdl_generation,
             )
         };
         self.hw.awdl(ch, he, single, stable, no_rotation, no_ldpc, g)
@@ -356,7 +463,7 @@ impl Supervisor {
         if !ok {
             s.switch_failed()
         } else if awdl_pipe_confirmed(resume, attached, changed, version, version) {
-            s.switched(resume)
+            s.switched(resume, now)
         } else {
             s.rt.switch = Some((resume, version, now))
         }
@@ -370,7 +477,17 @@ impl SupervisorInner {
             self.start(true)
         }
     }
-    pub(super) fn switched(&mut self, resume: bool) {
+    pub(super) fn switched(&mut self, resume: bool, now: Instant) {
+        // The radio keeps counting while only the station is running.
+        // Start with new baselines when the AWDL pipe is reattached.
+        if resume {
+            self.rt.evidence.retune();
+            self.tx_stall.reset();
+            self.rt.peer = None;
+            self.rt.probing = None;
+            self.rt.passive = self.rt.passive.map(|_| now);
+            self.last_awdl_heard = now;
+        }
         self.rt.retained = !resume;
         self.state = if resume {
             RadioState::On

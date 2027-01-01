@@ -16,10 +16,10 @@ public static class L
     static readonly Dictionary<string, string> Cultures = new(StringComparer.Ordinal)
     {
         ["en"] = "en-US", ["zh"] = "zh-CN", ["zh-Hant"] = "zh-TW", ["fr"] = "fr-FR",
-        ["es"] = "es-ES", ["ko"] = "ko-KR", ["ja"] = "ja-JP", ["ru"] = "ru-RU", ["uk"] = "uk-UA",
+        ["es"] = "es-ES", ["ko"] = "ko-KR", ["ja"] = "ja-JP", ["ru"] = "ru-RU", ["uk"] = "uk-UA", ["ar"] = "ar-SA",
     };
 
-    static readonly Dictionary<string, Lazy<Dictionary<string, string>>> Packs = new[] { "zh-Hant", "fr", "es", "ko", "ja", "ru", "uk" }
+    static readonly Dictionary<string, Lazy<Dictionary<string, string>>> Packs = new[] { "zh-Hant", "fr", "es", "ko", "ja", "ru", "uk", "ar" }
         .ToDictionary(code => code, code => new Lazy<Dictionary<string, string>>(() => Load(code)), StringComparer.Ordinal);
 
     public static string Code { get; private set; } = Detect("auto", CultureInfo.CurrentUICulture.Name);
@@ -32,7 +32,7 @@ public static class L
         return parts[0] switch
         {
             "zh" => parts.Any(part => part is "hant" or "tw" or "hk" or "mo") ? "zh-Hant" : "zh",
-            "fr" => "fr", "es" => "es", "ko" => "ko", "ja" => "ja", "ru" => "ru", "uk" => "uk", _ => "en",
+            "fr" => "fr", "es" => "es", "ko" => "ko", "ja" => "ja", "ru" => "ru", "uk" => "uk", "ar" => "ar", _ => "en",
         };
     }
 
@@ -312,6 +312,10 @@ public static class L
         ["nav.appearance"] = ("外观", "Appearance"),
         ["nav.home"] = ("首页", "Home"),
         ["set.uiFont"] = ("界面字体", "Interface font"),
+        ["set.searchFonts"] = ("搜索字体", "Search fonts"),
+        ["set.noFonts"] = ("没有匹配的字体", "No matching fonts"),
+        ["star.title"] = ("传输成功", "Transfer complete"),
+        ["star.action"] = ("喜欢 nekodrop？去 GitHub 点亮一颗星", "Like nekodrop? Star it on GitHub"),
         ["set.cardRadius"] = ("卡片圆角", "Card corners"),
         ["set.resetRadius"] = ("重置", "Reset"),
         ["set.tab.general"] = ("常规", "General"),
@@ -411,6 +415,8 @@ public static class L
         ["set.folder"] = ("接收文件保存位置", "Save received files to"),
         ["set.accentHint"] = ("按钮、开关和雷达的颜色", "Buttons, switches and the radar"),
         ["set.startup"] = ("登录 Windows 时自动启动", "Start when I sign in to Windows"),
+        ["set.quitOnHomeClose"] = ("关闭首页时退出", "Quit when closing the Home panel"),
+        ["set.quitOnHomeCloseHint"] = ("点击关闭按钮或按 Alt+F4 会停止后台收发并中断传输。点击面板外部可隐藏面板。", "The close button and Alt+F4 stop background sharing and interrupt transfers. Click outside the panel to hide it."),
         ["set.hotkey"] = ("全局呼出快捷键", "Global shortcut"),
         ["set.hotkeyRecordTip"] = ("点一下，再按下新的组合键（需要 Ctrl / Alt / Shift / Win 之一，Esc 取消）", "Click, then press the new keys (with Ctrl, Alt, Shift or Win; Esc cancels)"),
         ["set.hotkeyPress"] = ("请按下组合键…", "Press the keys…"),
@@ -613,8 +619,8 @@ public static class L
         // Settings
         ["set.title"] = ("nekodrop 设置", "nekodrop settings"),
         ["set.heading"] = ("设置", "Settings"),
-        ["mode.concurrent.hint"] = ("nekodrop 自己连接你当前的 Wi-Fi，同时保持 AirDrop 可用。支持 WPA2 个人版和开放网络；WPA3、企业网会自动改用“按需”。",
-                                    "nekodrop joins your current Wi-Fi itself and keeps AirDrop available. Works with WPA2-Personal and open networks; WPA3 and enterprise networks fall back to on demand."),
+        ["mode.concurrent.hint"] = ("nekodrop 自己连接你当前的 Wi-Fi，同时保持 AirDrop 可用。使用企业网时，请先在 Windows 中连接。",
+                                    "nekodrop joins your current Wi-Fi itself and keeps AirDrop available. For enterprise Wi-Fi, connect in Windows first."),
         ["mode.ondemand.hint"] = ("平时由 Windows 自己的 Wi-Fi 驱动正常上网；附近的 iPhone 打开 AirDrop、你发送文件或打开 nekodrop 主窗口时才接管网卡，空闲一段时间后交还，接管期间会短暂断网。",
                                   "Windows' own Wi-Fi driver runs Wi-Fi as usual; nekodrop takes the card when an iPhone nearby opens AirDrop, you send something or open the nekodrop window, and gives it back after a while idle. Wi-Fi drops while nekodrop has the card."),
         ["set.trusted"] = ("总是接受的设备", "Always accept from"),
@@ -717,13 +723,14 @@ public static class L
         ["set.idleTimeout.short"] = ("按需模式被唤醒后若没有传输，等待多久自动把网卡还给 Windows（防止误触隔空投送菜单导致长时间断网）。", "How long on-demand mode waits without a transfer before returning the Wi-Fi card to Windows (prevents accidental AirDrop wake-ups from holding the card too long)."),
         ["wifi.fallback"] = ("已改用按需：{0}", "Running on demand: {0}"),
         ["wifi.unsupported.24ghzOnly"] = ("当前 Wi-Fi 只有 2.4 GHz，这张网卡同时连 Wi-Fi 时只能连 5 GHz", "This Wi-Fi is 2.4 GHz only, and this card joins only 5 GHz beside AirDrop"),
-        ["wifi.unsupported.gcmp256"] = ("此 Wi-Fi 使用 GCMP-256，同时连 Wi-Fi 需要路由器为单播和广播都提供 CCMP-128。", "This Wi-Fi uses GCMP-256. Concurrent mode needs CCMP-128 for both unicast and group traffic."),
-        ["wifi.unsupported.noCcmp"] = ("同时连 Wi-Fi 需要路由器为单播和广播都提供 CCMP-128", "Concurrent mode requires CCMP-128 for both unicast and group traffic"),
-        ["wifi.unsupported.tkipGroup"] = ("当前 Wi-Fi 是 WPA/WPA2 混合加密（广播用 TKIP），同时连 Wi-Fi 暂不支持", "This Wi-Fi is WPA/WPA2 mixed (TKIP for broadcasts), which Concurrent mode does not support yet"),
-        ["wifi.unsupported.tkip"] = ("当前 Wi-Fi 只用 TKIP 加密，同时连 Wi-Fi 不支持", "This Wi-Fi uses TKIP only, which Concurrent mode does not support"),
-        ["wifi.unsupported.wep"] = ("当前 Wi-Fi 用的是 WEP 或旧版 WPA 加密，同时连 Wi-Fi 不支持", "This Wi-Fi uses WEP or the original WPA, which Concurrent mode does not support"),
-        ["wifi.unsupported.enterprise"] = ("当前 Wi-Fi 是企业网 / 校园网（802.1X），同时连 Wi-Fi 暂不支持", "This Wi-Fi is an enterprise or campus network (802.1X), which Concurrent mode does not support yet"),
-        ["wifi.unsupported.fix"] = ("。把路由器的加密改成「WPA2-PSK / AES」后，在托盘菜单里重新选一次「同时」模式即可。", ". Set the router to WPA2-PSK (AES), then choose Concurrent again in the tray menu."),
+        ["wifi.unsupported.gcmp256"] = ("当前网卡后端不能用 GCMP-256 连接此网络。", "This adapter backend cannot use GCMP-256 on this network."),
+        ["wifi.unsupported.noCcmp"] = ("未找到网卡和路由器都支持的加密方式", "The adapter and access point have no compatible cipher"),
+        ["wifi.unsupported.tkipGroup"] = ("此网卡无法使用该网络的 TKIP 组密钥", "This adapter cannot use the network’s TKIP group key"),
+        ["wifi.unsupported.tkip"] = ("此网卡无法使用该网络的 TKIP 加密", "This adapter cannot use TKIP on this network"),
+        ["wifi.unsupported.wep"] = ("请先在 Windows 中连接此 WEP 或 WPA 网络", "Connect to this WEP or WPA network in Windows first"),
+        ["wifi.unsupported.enterprise"] = ("请先在 Windows 中连接此企业网或校园网，再切换到同时模式。需使用受信任的 802.1X 配置。", "Connect to this enterprise or campus network in Windows before switching to Concurrent mode. A trusted 802.1X profile is required."),
+        ["wifi.unsupported.wapi"] = ("没有可用的 WAPI-PSK 认证或匹配的 WAPI-CERT 配置。请联系网络管理员。", "No usable WAPI-PSK method or matching WAPI-CERT profile. Ask your network administrator."),
+        ["wifi.unsupported.fix"] = ("。也可以使用按需模式。", ". You can also use On-Demand mode."),
         ["ls.on"] = ("启用 LocalSend 互传（同局域网）", "Enable LocalSend (same network)"),
         ["ls.onHint"] = ("和装了 LocalSend 的手机、电脑互传（安卓、iPhone、Mac、Windows、Linux 都行），需要在同一个 Wi-Fi 或局域网里。使用 TCP / UDP 53317 端口。",
                          "Send to and receive from phones and computers running LocalSend (Android, iPhone, Mac, Windows, Linux) on the same Wi-Fi or local network. Uses TCP / UDP port 53317."),

@@ -336,6 +336,10 @@ std::string bss_security(const uint8_t *ies, size_t len, uint16_t capability) {
   for (size_t i = 0; i + 2 <= len;) {
     const uint8_t id = ies[i], n = ies[i + 1];
     if (i + 2 + n > len) break;
+    if (id == 68)
+      return sta_wapi::offers_cert(ies + i, 2 + n)
+          ? (sta_wapi::offers_psk(ies + i, 2 + n) ? "wapi-mixed" : "wapi-cert")
+          : (sta_wapi::offers_psk(ies + i, 2 + n) ? "wapi-psk" : "wapi-unsupported");
     if (id == 48 && n >= 8) {
       rsn = true;
       const uint8_t *r = ies + i + 2;
@@ -350,7 +354,7 @@ std::string bss_security(const uint8_t *ies, size_t len, uint16_t capability) {
           if (r[o + 3] == 2 || r[o + 3] == 6) psk = true;
           else if (r[o + 3] == 8) sae = true;
           else if (r[o + 3] == 18) owe = true;
-          else if (r[o + 3] == 1 || r[o + 3] == 5) dot1x = true;
+          else if (r[o + 3] == 1 || r[o + 3] == 5 || r[o + 3] == 12) dot1x = true;
         }
       }
     }
@@ -1428,7 +1432,7 @@ private:
     _master_sync = {};
     _hold_since = {};
     _hold_off_until = {};
-    _last_peer_pm_us = 0;
+    for (Peer &p : _peers) p.last_pm_us = 0;
     _tcp_acks.clear();
   }
 
@@ -1568,9 +1572,8 @@ private:
       }
     }
     const bool to_us = _own_set && std::memcmp(f.data + 4, _own.data(), 6) == 0;
-    if (_dev.is_mt7925() && f.len >= 16 && (f.data[1] & 0x10u) != 0 &&
-        find_peer_const(f.data + 10) != nullptr) {
-      _last_peer_pm_us = now_us();
+    if (_dev.is_mt7925() && f.len >= 16 && (f.data[1] & 0x10u) != 0) {
+      if (Peer *pm_peer = find_peer(f.data + 10)) pm_peer->last_pm_us = now_us();
     }
     if (_dev.is_mt7925() && to_us && is_data(fc) && f.len >= 24 && f.channel == _dev.channel() &&
         std::memcmp(f.data + 16, kAwdlBssid, 6) == 0) {
@@ -1714,7 +1717,7 @@ private:
     uint16_t seq = 0;     /* TID 0 sequence number, last used */
     uint16_t ack_seq = 0; /* TID 6 sequence number for pure TCP ACKs */
     uint64_t data = 0, bulk_frames = 0, rx_bulk = 0;
-    uint64_t last_tx_ba_us = 0, tx_ba_agreed_us = 0, last_active_us = 0;
+    uint64_t last_tx_ba_us = 0, tx_ba_agreed_us = 0, last_active_us = 0, last_pm_us = 0;
     bool tx_ba = false, addba_pending = false;
     unsigned addba_tries = 0;
     uint16_t addba_ssn = 0;
@@ -2023,6 +2026,7 @@ private:
       p.addba_pending = false;
       p.addba_tries = 0;
       p.bulk_frames = 0;
+      p.last_pm_us = 0;
       p.sta_ok = _dev.sta_add(p.wcid, p.addr.data(), p.caps);
       if (p.sta_ok) {
         p.sta_retry.note_ok();
@@ -2050,8 +2054,9 @@ private:
       } else if (!_unicast_stall_since_us) {
         _unicast_stall_since_us = t;
       } else {
+        const uint64_t inflight_pm_us = mt_policy::latest_inflight_pm_us(_peers, _inflight_wcid);
         const uint64_t flush_us =
-            awdl::wcid_stall_flush_threshold_us(_inflight_wcid.size(), queue_empty, t, _last_peer_pm_us);
+            awdl::wcid_stall_flush_threshold_us(_inflight_wcid.size(), queue_empty, t, inflight_pm_us);
         if (!_unicast_ba_reset_done && flush_us > 0 && mt_policy::elapsed_at_least(t, _unicast_stall_since_us, flush_us)) {
           _unicast_ba_reset_done = true;
           const bool pm_recent = flush_us == awdl::kWcidStallFlushPmUS;
@@ -2280,7 +2285,7 @@ private:
   uint64_t _unicast_acked = 0, _unicast_failed = 0, _wcid_tx_done = 0, _last_wcid_done = 0, _unicast_stall_since_us = 0;
   bool _unicast_ba_reset_done = false, _flushing_stalled_wcid = false;
   unsigned _wcid_consecutive_stalls = 0;
-  uint64_t _retry_enqueue_seq = 0, _last_peer_pm_us = 0;
+  uint64_t _retry_enqueue_seq = 0;
   std::vector<RetryFrame> _flushed_requeue;
   uint64_t _window_retries = 0, _window_retry_acked = 0, _zombie_purged = 0, _retry_expired = 0, _window_holds = 0;
 };
