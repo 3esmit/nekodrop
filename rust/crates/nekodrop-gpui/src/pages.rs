@@ -219,6 +219,7 @@ fn language_name(code: &str) -> &str {
         "ru" => "Русский",
         "uk" => "Українська",
         "th" => "ไทย",
+        "ar" => "العربية",
         other => other,
     }
 }
@@ -417,16 +418,18 @@ impl Ui {
             row = row.child(
                 at(34., 0., (strip_x-40.).max(0.), h-2.)
                     .flex()
+                    .when(rtl(), |d| d.flex_row_reverse())
                     .items_center()
                     .overflow_hidden()
                     .child(label(r.peer.clone(), 12., INK).font_weight(FontWeight::MEDIUM).max_w(px(108.)).truncate().flex_none())
-                    .child(label(format!(" · {}", r.name), 12., SUB).min_w_0().truncate())
+                    .child(label(" · ", 12., SUB).flex_none())
+                    .child(label(r.name.clone(), 12., SUB).min_w_0().truncate())
                     .when(r.failed, |s| {
                         s.child(label(" · ", 12., SUB))
                             .child(label(L::t("main.incomplete"), 12., RED))
                     })
                     .when(self.demo && !r.failed, |s| {
-                        s.child(label(" · 14:37", 12., SUB))
+                        s.child(label(" · ", 12., SUB)).child(label("14:37", 12., SUB))
                     }),
             )
         }
@@ -549,7 +552,7 @@ impl Ui {
                     }
                 },
             ))
-            .child(at(48., top_inset + 12., 460., 32.).flex().items_center()
+            .child(at(48., top_inset + 12., 460., 32.).flex().when(rtl(), |d| d.flex_row_reverse()).items_center()
                 .child(strong(label(L::t("hist.heading"), 20., INK))));
         d=d.child(panel(16.,bar,total,32.,8.,CARD))
             .child(at(x,bar+4.,width,24.).shape(Part::Chip, 6.).bg(rgb(TINT)))
@@ -686,7 +689,7 @@ impl Ui {
         let top=top_inset + 44.;
         let footer=height - bottom_inset - 56.;
         let viewport=(footer-top).max(1.);
-        d=d.child(at(left+16.,top-32.,508.,32.).flex().items_center()
+        d=d.child(at(left+16.,top-32.,508.,32.).flex().when(rtl(), |d| d.flex_row_reverse()).items_center()
             .child(strong(label(self.state.apps.page(self.tab).map(|p|p.name.clone()).unwrap_or_else(||navigation::title(self.tab)),20.,INK))));
         if !self.state.themes.is_empty() {
             d = d.on_drop(cx.listener(|s, drop: &ExternalPaths, _, cx| {
