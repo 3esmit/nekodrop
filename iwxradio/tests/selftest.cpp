@@ -94,6 +94,12 @@ int main(int argc, char **argv) {
   static_assert(!cards::ty_tx_ba_offload(0x430, 256, true, 3));
   static_assert(!cards::ty_tx_ba_offload(0x420, 256, false, 3));
   static_assert(!cards::ty_tx_ba_offload(0x420, 256, true, 4));
+  static_assert(cards::so_gf_tx_ba_offload(true, 256, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(false, 256, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 128, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 512, true, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 256, false, 3));
+  static_assert(!cards::so_gf_tx_ba_offload(true, 256, true, 4));
   static_assert(cards::is_ax201_sof_hr2(0x7AF0, 0x00748086, 0x430, 0x0010a100));
   static_assert(!cards::is_ax201_sof_hr2(0x7AF0, 0x00741028, 0x430, 0x0010a100));
   static_assert(!cards::is_ax201_sof_hr2(0x7AF0, 0x00740000, 0x430, 0x0010a100));
@@ -477,6 +483,18 @@ int main(int argc, char **argv) {
         cards::select(0x7AF0, 0x430, 0x0010a100, 0x00908086).tested ||
         cards::select(0x7AF0, 0x430, 0x0010d000, 0x00748086).tested) {
       std::printf("FAIL SoF/HR2 tested status or subsystem match\n");
+      failures++;
+    }
+  }
+  {
+    // Match the radio family independently of the PCI subsystem.
+    if (!cards::select(0x7AF0, 0x370, 0x0010d000).so_gf ||
+        !cards::select(0x7A70, 0x430, 0x0010d000).so_gf ||
+        !cards::select(0x51F0, 0x430, 0x0010d000, 0x00941028).so_gf ||
+        cards::select(0x2725, 0x430, 0x0010d000).so_gf ||
+        cards::select(0x7A70, 0x430, 0x0010a100).so_gf ||
+        cards::select(0x51F0, 0x370, 0x1010d000).so_gf) {
+      std::printf("FAIL AX211 So/GF firmware TX BA family selection\n");
       failures++;
     }
   }
