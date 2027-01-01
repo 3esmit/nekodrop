@@ -1,6 +1,12 @@
 # NekoDrop for MT7925 and FastConnect 7800
 
-This unofficial Windows fork builds on [NekoDrop 3.7.1](https://github.com/zheznanohana/nekodrop/releases/tag/v3.7.1) and the [upstream build update](https://github.com/zheznanohana/nekodrop/commit/dec6afa91fa29d5f5bfeb723ff98e04c0861ddca). The [original 3.5.1 branch](https://github.com/3esmit/nekodrop/tree/fix/mt7925-n1-discovery) preserves the December 18 MT7925 source and test.
+This unofficial Windows fork tracks [NekoDrop 3.9.4 Stable](https://github.com/zheznanohana/nekodrop/releases/tag/v3.9.4) through [upstream commit eb08ab0f](https://github.com/zheznanohana/nekodrop/commit/eb08ab0fe720c17edbf0b72fc75883eb87bba248). The [original 3.5.1 branch](https://github.com/3esmit/nekodrop/tree/fix/mt7925-n1-discovery) preserves the December 18 MT7925 source and test.
+
+## January 1, 2027 source update
+
+The two radio changes are under review in [MT7925 discovery #943](https://github.com/zheznanohana/nekodrop/pull/943) and [WCN7850 E0FB105B on-demand support #944](https://github.com/zheznanohana/nekodrop/pull/944). The updated radios built and passed their offline tests. Hardware results below refer to the earlier builds. The E0FB105B board still needs separate testing with upstream's new concurrent Wi-Fi implementation.
+
+In this fork, Home appears in the taskbar and Alt+Tab. Clicking outside Home minimizes the window. The tray icon restores it when minimized or covered. The close button follows the existing quit preference.
 
 ## Changes on December 26, 2026
 
@@ -13,7 +19,7 @@ The setup wizard identifies the fork, offers Brazilian Portuguese and leaves the
 
 ## Using the Qualcomm radio
 
-1. Keep Ethernet available. An AirDrop session uses the Wi-Fi card exclusively. Windows gets the card back after the session. This board supports on-demand mode only.
+1. Keep Ethernet available. An AirDrop session uses the E0FB105B Wi-Fi card exclusively. Windows gets the card back after the session. This branch enables on-demand mode only for this board.
 2. Open **NekoDrop → Send**. On an unlocked iPhone, select **AirDrop → Everyone for 10 Minutes** and open the AirDrop picker on a disposable file.
 3. Try a transfer in each direction. Confirm both files open. Close the Send panel and check that normal Windows Wi-Fi returns after the idle timeout.
 4. If the card fails to return, use the NekoDrop Wi-Fi recovery shortcut. Recovery stops and disables the service. See [the recovery script](installer/restore.ps1) before re-enabling the service.
@@ -30,6 +36,8 @@ ctest --test-dir build/mtradio --output-on-failure
 cargo test --locked --manifest-path rust/Cargo.toml -p nekodrop-service --lib qca_wcn7850
 py -3 scripts/card_lab.py check
 ```
+
+## Earlier local installers
 
 The local test installer used the [upstream 3.7.1 Windows package](https://github.com/zheznanohana/nekodrop/releases/tag/v3.7.1) for unchanged components, including the desktop client. The GitHub asset digest was checked before extraction. The Rust engine, both modified radios, register proxy, catalogs and setup were built locally. The two target radios' firmware files were included and checked against the pinned hashes. All 76 packaged files matched staging. A fresh full build can differ.
 
