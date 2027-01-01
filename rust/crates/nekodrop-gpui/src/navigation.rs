@@ -578,8 +578,7 @@ impl Ui {
     }
     pub(super) fn appearance_button(&self, root: Div, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let header_y = skin::layout().header_y(height);
-        // A finger aiming at close must not land here; a mouse needs no gap.
-        let right = width - if skin::mac() { 6. } else { 42. + touch::close_gap() };
+        let right = width - if skin::mac() { 6. } else { placement::MAIN_CONTROLS + 2. + touch::close_gap() };
         let (glyph, key, next) = match self.state.color_mode.as_str() {
             "dark" => ("\u{e708}", "nav.dark", "light"),
             "light" => ("\u{e706}", "nav.light", "system"),

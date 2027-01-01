@@ -3,6 +3,25 @@ use super::*;
 use nekodrop_win_shell::chrome::{self, PixelRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+pub(super) const MAIN_CONTROLS: f32 = 80.;
+
+pub(super) fn panel_options(page: Page, bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        show: page != Main,
+        titlebar: None,
+        kind: WindowKind::Normal,
+        is_minimizable: page == Main,
+        is_resizable: false,
+        ..Default::default()
+    }
+}
+
+pub(super) fn visible(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    unsafe { IsWindowVisible(hwnd as _) != 0 && IsIconic(hwnd as _) == 0 }
+}
+
 pub fn target(width: f32, height: f32, main: bool) -> (PixelRect, f32, u32) {
     let pt = if main {
         nekodrop_win_shell::tray::notification_point()
@@ -103,12 +122,18 @@ pub(super) fn present(hwnd: isize) {
 }
 
 // GPUI can fall back to a centered initial placement on another DPI.
-// Show the already-positioned native popup without replaying that placement.
+// Show the already-positioned panel without replaying that placement.
 pub fn show_main(win: &Window, cx: &mut App) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+        HWND_TOP, IsIconic, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
     };
     let hwnd = handle(win);
+    unsafe {
+        if IsIconic(hwnd as _) != 0 {
+            ShowWindow(hwnd as _, SW_RESTORE);
+        }
+    }
     cx.foreground_executor()
         .spawn(async move {
             if hwnd != 0 && chrome::client_rect(hwnd).is_some() {
@@ -445,9 +470,7 @@ fn install(win: &Window, kind: usize) {
                         if mac {
                             (title..width - 40.).contains(&x)
                         } else {
-                            let gap = touch::close_gap();
-                            (title..width - 76. - gap).contains(&x)
-                                || (width - 40. - gap..width - 40.).contains(&x)
+                            header_drag(x, title, width, touch::close_gap())
                         }
                     } else if mac {
                         x >= 64.
@@ -470,6 +493,11 @@ fn install(win: &Window, kind: usize) {
             SetWindowSubclass(hwnd, caption, 0x4e44, kind);
         }
     }
+}
+fn header_drag(x: f32, title: f32, width: f32, gap: f32) -> bool {
+    let controls = width - MAIN_CONTROLS;
+    (title..controls - 36. - gap).contains(&x)
+        || (controls - gap..controls).contains(&x)
 }
 #[cfg(not(windows))]
 fn install(_: &Window, _: usize) {}
@@ -541,12 +569,12 @@ impl Ui {
                     if p.x.abs_diff(x) > 6 || p.y.abs_diff(y) > 6 { return; }
                     continue;
                 }
-                let _ = weak.update_in(cx, |ui, win, cx| {
+                let _ = weak.update_in(cx, |ui, win, _| {
                     if ui.nav.tab.is_none() && ui.panel.closing.is_none()
-                        && !win.is_window_active() && handle(win) == hwnd
+                        && !win.is_window_active() && handle(win) == hwnd && visible(hwnd)
                         && chrome::client_rect(hwnd).is_some_and(|r| !inside(r, p.x, p.y))
                     {
-                        ui.close_panel(win, cx);
+                        win.minimize_window();
                     }
                 });
                 return;
@@ -623,7 +651,56 @@ impl Ui {
 }
 #[cfg(test)]
 mod tests {
-    use super::{PixelRect, fluent, layout};
+    use super::{Main, PixelRect, Send, WindowKind, fluent, header_drag, layout, panel_options};
+
+    #[test]
+    fn home_can_be_minimized_and_recalled_from_the_taskbar() {
+        let home = panel_options(Main, Default::default());
+        assert_eq!(home.kind, WindowKind::Normal);
+        assert!(home.is_minimizable);
+        assert!(!home.show);
+        let send = panel_options(Send, Default::default());
+        assert_eq!(send.kind, WindowKind::Normal);
+        assert!(send.show);
+    }
+
+    #[test]
+    fn dragging_skips_the_appearance_minimize_and_close_buttons() {
+        for width in [420., 468., 728.] {
+            for gap in [0., 16.] {
+                assert!(header_drag(250., 200., width, gap));
+                for x in [100., width - 98. - gap, width - 60., width - 20.] {
+                    assert!(!header_drag(x, 200., width, gap));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_minimized_panel_does_not_keep_discovery_visible() {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows_sys::core::w!("STATIC"), std::ptr::null(), WS_POPUP,
+                -4000, -4000, 4, 4, null_mut(), null_mut(), null_mut(), std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let raw = hwnd as isize;
+            assert!(!super::visible(raw));
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(super::visible(raw));
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert_ne!(IsIconic(hwnd), 0);
+            assert!(!super::visible(raw));
+            assert!(!nekodrop_win_shell::chrome::mostly_visible(raw));
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(super::visible(raw));
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
+    }
     #[test]
     fn only_opted_in_home_close_requests_tray_quit() {
         use crate::{Main, Send, Ui};

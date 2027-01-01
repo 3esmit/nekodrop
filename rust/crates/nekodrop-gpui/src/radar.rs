@@ -722,11 +722,8 @@ impl Ui {
         let starting = air && !self.demo && radio == Some("starting");
         let transferring = self.state.devices.iter().any(nearby::transferring);
         let listening = ready && self.state.online && win.is_window_active() && hint.is_none();
-        let animate = (listening || transferring) && mode == 0 && !self.still && {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-            let hwnd = placement::handle(win) as _;
-            unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
-        };
+        let animate = (listening || transferring) && mode == 0 && !self.still
+            && placement::visible(placement::handle(win));
         let (fade, clock) = self.scene.sample(now, mode, animate, self.still);
         if fade < 1. {
             d = d.top(px(8. * (1. - fade))).opacity(fade);
