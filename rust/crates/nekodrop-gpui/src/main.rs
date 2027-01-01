@@ -11,6 +11,7 @@ mod about;
 mod accessibility;
 mod identity;
 mod general;
+mod connection_card;
 mod forms;
 mod star;
 mod thai;
@@ -922,6 +923,14 @@ fn main() {
             }
             cx.update(move |cx| {
                 if !background || ui.live.is_none() || !ui.state.error.is_empty() {
+                    if ui.demo && args.iter().any(|a| a=="--demo-app-links") {
+                        ui.state.app_links.enabled=true;
+                        ui.state.app_links.apps=vec![
+                            (r"C:\Program Files\Example Editor\Editor.exe".into(),Some(true)),
+                            (r"C:\Users\Demo\AppData\Local\Programs\SampleDownloader\Download Manager.exe".into(),None),
+                            (r"D:\Apps\Photo Studio\Photos.exe".into(),Some(false)),
+                        ];
+                    }
                     if ui.demo && args.iter().any(|a| a=="--demo-rail") {
                         for (id, name, icon) in [("phone","通知互联","phone"),("notes","Notes","note")] {
                             let page = serde_json::json!({"schema":"nekopage/1","route":"home","icon":icon,

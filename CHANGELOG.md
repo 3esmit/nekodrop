@@ -6,6 +6,22 @@
 
 ---
 
+## v3.9.3 (Preview / 预览版)
+
+### 中文
+
+- **与其他应用联动**：在「设置 → 常规」开启后，可查看请求连接的应用、核对程序路径，逐个开启、关闭或移除。默认关闭，联动后发送端无需为每次分享重复授权。
+- **从其他应用直接分享**：接入的 Windows 应用可以在自己的界面列出附近设备，发送文件或网页链接，跟踪进度并取消自己的传输。不需要开启 AI 助手或 MCP。只想使用 nekodrop 的设备选择界面，也可以直接打开文件，无需联动。
+- **开发者**：[本地 SDK 接入文档](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/README.zh-CN.md) · [Rust 示例](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/rust/crates/nekodrop-sdk/examples/share.rs) · [C 接口](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/nekodrop_sdk.h)
+
+### English
+
+- **Connect other apps** in Settings → General. Review each executable path, allow, disable or forget individual apps. Connections are off by default. Once linked, an app can share without repeated sender-side prompts.
+- **Share from another Windows app** using its own device picker, file and link actions, progress and cancellation. No AI assistant or MCP required. Apps can also hand files to the native nekodrop picker without linking.
+- **Developers**: [Local SDK guide](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/README.md) · [Rust example](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/rust/crates/nekodrop-sdk/examples/share.rs) · [C interface](https://github.com/zheznanohana/nekodrop/blob/v3.9.3/sdk/integration/nekodrop_sdk.h)
+
+---
+
 ## v3.9.2 (Stable / 稳定版)
 
 ### 中文

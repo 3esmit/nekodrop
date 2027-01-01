@@ -16,6 +16,7 @@ mod transfers;
 #[rustfmt::skip]
 #[path="../../nekodrop-desktop/src/desktop/accounts.rs"]
 mod accounts;
+pub(super) mod app_links;
 mod beacon_room;
 mod experiments;
 pub(super) mod race;
@@ -69,6 +70,7 @@ pub struct Snapshot {
     pub apps: crate::apps::Registry,
     pub race: Value,
     pub mcp: mcp::Status,
+    pub app_links: app_links::View,
     pub control_page: (u64, String),
     pub login_request: Option<&'static str>,
     pub bars: Vec<Value>,
@@ -208,6 +210,8 @@ pub enum Action {
     LinkedBatch(Vec<Value>),
     App(usize,u64,String,Value),
     Race(Value),
+    AppLink(Option<String>, bool),
+    ForgetApp(String),
     Mcp(bool, bool),
     LoginRequest(u64, &'static str),
     McpTune(bool),
@@ -1216,6 +1220,7 @@ async fn run(
     let mut feedback = mcp::Access::default();
     let mut access = mcp::Access::default();
     access.init(&d,&mut s.mcp);
+    let mut apps = app_links::Server::new(&d, &mut s.app_links);
     let mut mcp_io = tokio::task::JoinSet::<mcp::Pending>::new();
     enum Input {
         Cameras(nekodrop_core::cameras::Catalog),
@@ -1265,6 +1270,17 @@ async fn run(
                      if let Some(action)=job.ok().and_then(|job|access.finish_io(job,&mut s)){
                          Input::Command(Some(action))
                      } else { continue; }
+                 }
+                 Some(call)=apps.next()=>{
+                     dirty=true;
+                     let wake=apps.handle(call,&d,&mut s,&mut tr,race.active());
+                     if wake && !tr.is_looking() {
+                         tr.look(&d.core,true);
+                         radio.look(true);
+                         if !browse.panel {browse.stop_at.get_or_insert(std::time::Instant::now());}
+                         if let Some(link)=d.core.service_link(){link.wake().await;}
+                     }
+                     continue;
                  }
                  call=access.next()=>{
                     if let Some(call)=call {
@@ -1382,6 +1398,14 @@ async fn run(
                     }
                     Action::LoginRequest(id, status)=>{
                         if s.control_page.0 == id { s.login_request = Some(status); }
+                    }
+                    Action::ForgetApp(path)=>{
+                        s.app_links.apps.retain(|(p,_)|p!=&path);
+                        let enabled=s.app_links.enabled;
+                        apps.change(&mut s.app_links,None,enabled);
+                    }
+                    Action::AppLink(path,on)=>{
+                        apps.change(&mut s.app_links,path,on);
                     }
                     Action::Mcp(on,write)=>{
                         access.set_access(&d,&mut s.mcp,on,write);
@@ -1895,6 +1919,7 @@ async fn run(
                         if let Err(e) = tr.event(&d.core, &v) {
                             s.error = e
                         }
+                        apps.refresh(&mut tr);
                         s.transfer_succeeded = tr.transfer_succeeded;
                         if modules.has(Modules::XIAOMI) {
                             crate::xiaomi_share::pairing_ready(&v);
@@ -2008,7 +2033,9 @@ async fn run(
                     s.download = None;
                     dirty = true;
                 }
-                if browse.should_stop(tr.finished(), std::time::Instant::now()) {
+                apps.refresh(&mut tr);
+                dirty |= apps.check_listener(&mut s.app_links);
+                if !apps.browsing() && browse.should_stop(tr.finished(), std::time::Instant::now()) {
                     tr.look(&d.core, false);
                     radio.look(false);
                     dirty = true;
@@ -2474,6 +2501,42 @@ fn loopback() {
                 assert_eq!(state.default_devices.len(),usize::from(pinned));
                 println!("GPUI TLS peer default={pinned}");
             }
+            if std::env::var_os("NEKODROP_SDK_LOOPBACK").is_some(){
+                let exe=std::env::current_exe().unwrap();
+                let owner=exe.display().to_string();
+                let sdk=nekodrop_sdk::Client::from_executable(exe).unwrap();
+                tx.send(Action::Mcp(false,false)).unwrap();
+                tx.send(Action::AppLink(None,true)).unwrap();
+                while !observer.lock().unwrap().app_links.enabled {wait().await;}
+                assert!(!observer.lock().unwrap().mcp.enabled);
+                assert_eq!(sdk.status().await.unwrap()["linked"],false);
+                assert_eq!(sdk.devices().await.unwrap_err(),"not_linked");
+                tx.send(Action::AppLink(Some(owner.clone()),true)).unwrap();
+                while !observer.lock().unwrap().app_links.apps.iter().any(|(p,v)|p==&owner&&*v==Some(true)){wait().await;}
+                let devices=sdk.devices().await.unwrap();
+                let row=devices["devices"].as_array().unwrap().iter().find(|r|r["target"]["id"]==id).unwrap();
+                let target:nekodrop_sdk::Target=serde_json::from_value(row["target"].clone()).unwrap();
+                let sdk_file=root.join("SDK 文件.bin");
+                fs::write(&sdk_file,&bytes).unwrap();
+                let paths=vec![sdk_file.display().to_string()];
+                let mut stale=target.clone();
+                stale.generation.push('!');
+                assert_eq!(sdk.send_files(stale,paths.clone()).await.unwrap_err(),"stale_device");
+                let mut job=sdk.send_files(target,paths).await.unwrap();
+                let job_id=job["id"].as_str().unwrap().to_owned();
+                while job["terminal"]!=true{
+                    job=sdk.watch(&job_id,job["seq"].as_u64().unwrap()).await.unwrap();
+                }
+                assert_eq!(job["state"],"sent");
+                assert_eq!(fs::read(root.join("return/SDK 文件.bin")).unwrap(),bytes);
+                assert_eq!(sdk.transfer(&job_id).await.unwrap(),job);
+                assert_eq!(sdk.cancel(&job_id).await.unwrap_err(),"unknown_job");
+                tx.send(Action::AppLink(Some(owner.clone()),false)).unwrap();
+                while observer.lock().unwrap().app_links.apps.iter().any(|(p,v)|p==&owner&&*v==Some(true)){wait().await;}
+                assert_eq!(sdk.transfer(&job_id).await.unwrap_err(),"not_linked");
+                tx.send(Action::AppLink(None,false)).unwrap();
+                println!("SDK: MCP off, pending, grant, stale guard, 131073 bytes, watch, sent, cancel guard and revocation verified");
+            }
             tx.send(Action::Stage(vec![path.to_string_lossy().into_owned()]))
                 .unwrap();
             tx.send(Action::Transfer(
@@ -2486,7 +2549,7 @@ fn loopback() {
                 .unwrap()
                 .history
                 .iter()
-                .any(|r| r.is_sent() && !r.failed())
+                .any(|r| r.is_sent() && !r.failed() && r.name.contains("payload.bin"))
             {
                 wait().await
             }

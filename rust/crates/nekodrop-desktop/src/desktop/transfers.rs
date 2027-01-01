@@ -193,6 +193,7 @@ pub(super) struct Transfers {
     plugin_labels: HashMap<String, String>,
     stale: HashMap<String, Instant>,
     outgoing: HashMap<String, Outgoing>,
+    pub(super) completed_send: Option<(String, String, u64, f64)>,
     outcomes: HashMap<String, String>,
     reset_at: HashMap<String, Instant>,
     incoming: HashMap<String, Incoming>,
@@ -1310,6 +1311,7 @@ impl Transfers {
                             send.meter.done,
                         ));
                     }
+                    self.completed_send = Some((id.to_owned(), p.state.clone(), send.meter.done, send.progress));
                     if let Some(text) = outcome.as_ref().filter(|_| listed) {
                         self.outcomes.insert(p.id.clone(), text.clone());
                     }
@@ -1456,6 +1458,9 @@ impl Transfers {
             return Err(errors.join("; "));
         }
         Ok(())
+    }
+    pub(super) fn job_progress(&self, id:&str)->Option<(f64,u64)> {
+        self.outgoing.get(id).map(|job|(job.progress,job.meter.done))
     }
     /// Keep an explicit accessibility confirmation bound to exactly one transfer.
     pub(super) fn outgoing_id(&self, device:&str)->Option<&str> {

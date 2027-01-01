@@ -167,6 +167,7 @@ impl Ui {
                 .child(self.field(32., 44. + h, 488., 32., pages::field_hint("set.name"), cx)),
         );
         root = name.place(root, &mut top);
+        root = self.connection_card(cx).place(root, &mut top);
 
         let mut files = Group::new();
         let change = L::t("main.change");

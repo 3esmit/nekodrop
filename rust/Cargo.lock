@@ -4371,6 +4371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nekodrop-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "nekodrop-appleid-tpm"
 version = "0.1.0"
 dependencies = [
@@ -4523,12 +4532,14 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "nekodrop-api",
  "nekodrop-appleid-tpm",
  "nekodrop-contracts",
  "nekodrop-core",
  "nekodrop-localsend",
  "nekodrop-mcp",
  "nekodrop-media",
+ "nekodrop-sdk",
  "nekodrop-transfer",
  "nekodrop-win-platform",
  "nekodrop-win-shell",
@@ -4593,8 +4604,9 @@ dependencies = [
 
 [[package]]
 name = "nekodrop-mcp"
-version = "3.9.2"
+version = "3.9.3"
 dependencies = [
+ "nekodrop-api",
  "serde_json",
  "windows-sys 0.59.0",
 ]
@@ -4720,6 +4732,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "nekodrop-sdk"
+version = "0.1.0"
+dependencies = [
+ "nekodrop-api",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.59.0",
+ "winreg",
 ]
 
 [[package]]
